@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
 #include "qapi/error.h"
 #include "qom/object.h"
 #include "hw/core/qdev.h"
@@ -58,6 +59,7 @@ struct USB4TunnelDsp {
     uint32_t dport;         /* its downstream USB4 port, 1-based */
     uint32_t depth;
     bool registered;
+    bool reserve_for_dock;
     /* host tunnel target (no usb4-device): ACPI _DSD, as usb4-tunnel-port */
     uint32_t usb4_port_number;
     bool acpi_hotplug_d3;
@@ -114,6 +116,27 @@ static void dsp_realize(PCIDevice *d, Error **errp)
     if (local_err) {
         error_propagate(errp, local_err);
         return;
+    }
+    if (s->reserve_for_dock) {
+        PCIResReserve reserve = {
+            .bus = 8,
+            .io = -1,
+            .mem_non_pref = 16 * MiB,
+            .mem_pref_32 = -1,
+            .mem_pref_64 = -1,
+        };
+
+        /*
+         * Firmware looks for the QEMU resource reservation capability on
+         * the generic Red Hat port. Reserve space for a dock and its
+         * downstream bridges even if the USB4 port is empty at boot.
+         */
+        pci_config_set_vendor_id(d->config, PCI_VENDOR_ID_REDHAT);
+        pci_config_set_device_id(d->config, PCI_DEVICE_ID_REDHAT_PCIE_RP);
+        if (pci_bridge_qemu_reserve_cap_init(d, 0, reserve, errp) < 0) {
+            USB4_TUNNEL_DSP_GET_CLASS(s)->parent_exit(d);
+            return;
+        }
     }
     s->slot.depth = s->depth;
     /*
@@ -205,6 +228,8 @@ static const Property dsp_props[] = {
     DEFINE_PROP_STRING("usb4-device", USB4TunnelDsp, dev_path),
     DEFINE_PROP_UINT32("usb4-dport", USB4TunnelDsp, dport, 1),
     DEFINE_PROP_UINT32("x-depth", USB4TunnelDsp, depth, 1),
+    DEFINE_PROP_BOOL("x-reserve-for-dock", USB4TunnelDsp,
+                     reserve_for_dock, false),
     DEFINE_PROP_UINT32("eject-timeout-ms", USB4TunnelDsp,
                        slot.eject_timeout_ms, 10000),
     DEFINE_PROP_UINT32("settle-ms", USB4TunnelDsp, slot.settle_ms, 2000),
