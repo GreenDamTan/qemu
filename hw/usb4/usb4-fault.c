@@ -496,6 +496,13 @@ bool usb4_faults_rx(USB4Faults *fl, uint8_t pdf, const uint8_t *frame,
         qapi_event_send_usb4_reply_fault(path, i, pdf, s->str);
     }
     if (acts & (F_A_UNPLUG | F_A_REPLUG | F_A_HOST_RESET | F_A_HI_RESET)) {
+        /*
+         * QOM introspection can construct a host before the main AioContext
+         * exists. Allocate the BH only when a running host needs it.
+         */
+        if (!fl->bh) {
+            fl->bh = qemu_bh_new(f_bh, fl);
+        }
         qemu_bh_schedule(fl->bh);
     }
     if (acts & F_A_DROP) {
@@ -645,7 +652,6 @@ USB4Faults *usb4_faults_new(USB4Host *h)
     fl->rules_text = g_strdup("");
     fl->bh_unplug = g_ptr_array_new_with_free_func(g_free);
     fl->bh_replug = g_ptr_array_new_with_free_func(g_free);
-    fl->bh = qemu_bh_new(f_bh, fl);
     fl->icm_mode = 3;       /* connection manager mode, observed (2.3) */
 
     object_property_add(obj, "x-reply-faults", "str", f_get_rules,
@@ -676,7 +682,9 @@ void usb4_faults_free(USB4Faults *fl)
         return;
     }
     usb4_faults_hi_reset(fl);
-    qemu_bh_delete(fl->bh);
+    if (fl->bh) {
+        qemu_bh_delete(fl->bh);
+    }
     g_ptr_array_free(fl->rules, true);
     g_ptr_array_free(fl->bh_unplug, true);
     g_ptr_array_free(fl->bh_replug, true);

@@ -1383,10 +1383,29 @@ static void test_linux_single_msi_ar(void)
     t_stop(t);
 }
 
+static void test_device_help(void)
+{
+    const char *qemu = g_getenv("QTEST_QEMU_BINARY");
+    const char *argv[] = { qemu, "-device", "usb4-host,help", NULL };
+    g_autofree char *out = NULL;
+    g_autoptr(GError) err = NULL;
+    int status;
+
+    g_assert_nonnull(qemu);
+    g_assert_true(g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_DEFAULT,
+                               NULL, NULL, &out, NULL, &status, &err));
+    g_assert_no_error(err);
+    g_spawn_check_exit_status(status, &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(strstr(out, "usb4-host options:"));
+    g_assert_nonnull(strstr(out, "x-reply-faults=<str>"));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
+    qtest_add_func("/usb4-host/device-help", test_device_help);
     qtest_add_func("/usb4-host/identity", test_identity);
     qtest_add_func("/usb4-host/identity-q35", test_identity_q35);
     qtest_add_func("/usb4-host/loopback", test_loopback);
