@@ -9357,6 +9357,26 @@ static void nvme_exit(PCIDevice *pci_dev)
 
     nvme_subsys_unregister_ctrl(n->subsys, n);
 
+    /* Drop paths through this controller before its PCI device disappears. */
+    for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+        NvmeCtrl *replacement = NULL;
+        ns = nvme_subsys_ns(n->subsys, i);
+        if (!ns || ns->boot_ctrl != n) {
+            continue;
+        }
+        if (ns->params.shared) {
+            for (int j = 0; j < ARRAY_SIZE(n->subsys->ctrls); j++) {
+                NvmeCtrl *ctrl = nvme_subsys_ctrl(n->subsys, j);
+                if (ctrl && !pci_is_vf(&ctrl->parent_obj) &&
+                    (i != 1 || ctrl->namespace.blkconf.bootindex < 0)) {
+                    replacement = ctrl;
+                    break;
+                }
+            }
+        }
+        nvme_ns_set_boot_controller(ns, replacement);
+    }
+
     g_free(n->cq);
     g_free(n->sq);
     g_free(n->aer_reqs);

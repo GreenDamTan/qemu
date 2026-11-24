@@ -247,6 +247,7 @@ typedef struct NvmeNamespace {
     BlockConf    blkconf;
     int32_t      bootindex;
     char         bootindex_suffix[24];
+    NvmeCtrl     *boot_ctrl;
     int64_t      size;
     int64_t      moff;
     NvmeIdNs     id_ns;
@@ -414,6 +415,7 @@ int nvme_ns_setup(NvmeNamespace *ns, Error **errp);
 void nvme_ns_drain(NvmeNamespace *ns);
 void nvme_ns_shutdown(NvmeNamespace *ns);
 void nvme_ns_cleanup(NvmeNamespace *ns);
+void nvme_ns_set_boot_controller(NvmeNamespace *ns, NvmeCtrl *n);
 
 typedef struct NvmeAsyncEvent {
     QTAILQ_ENTRY(NvmeAsyncEvent) entry;
