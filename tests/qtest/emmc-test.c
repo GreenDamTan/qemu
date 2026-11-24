@@ -329,6 +329,27 @@ static void test_combined_reset(void)
     emmc_cleanup(&s);
 }
 
+static void test_unsupported_partition(void)
+{
+    EMMCTest s = {};
+    uint8_t frame[FRAME_SIZE];
+    uint32_t status;
+
+    emmc_init(&s);
+    for (unsigned part = 4; part <= 7; part++) {
+        status = emmc_command(&s, 6, 0x03b30000 | (part << 8),
+                              false, 0, false);
+        qtest_clock_step(s.qts, 1000000);
+        emmc_command(&s, 17, 0, true, 1, true);
+        emmc_fifo(&s, frame, true);
+        g_assert_cmphex(status & (1U << 7), !=, 0);
+        for (unsigned i = 0; i < FRAME_SIZE; i++) {
+            g_assert_cmphex(frame[i], ==, 0x5a);
+        }
+    }
+    emmc_cleanup(&s);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -338,5 +359,6 @@ int main(int argc, char **argv)
     qtest_add_func("emmc/boot-bounds", test_boot_bounds);
     qtest_add_func("emmc/rpmb-requires-frames", test_rpmb_requires_frames);
     qtest_add_func("emmc/combined-reset", test_combined_reset);
+    qtest_add_func("emmc/unsupported-partition", test_unsupported_partition);
     return g_test_run();
 }

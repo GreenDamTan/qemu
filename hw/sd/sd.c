@@ -1480,7 +1480,8 @@ static void emmc_function_switch(SDState *sd, uint32_t arg)
     if (index == EXT_CSD_PART_CONFIG) {
         uint8_t part = b & EXT_CSD_PART_CONFIG_ACC_MASK;
 
-        if (((part == EXT_CSD_PART_CONFIG_ACC_BOOT1 ||
+        if (part > EXT_CSD_PART_CONFIG_ACC_RPMB ||
+            ((part == EXT_CSD_PART_CONFIG_ACC_BOOT1 ||
               part == EXT_CSD_PART_CONFIG_ACC_BOOT2) && !sd->boot_part_size) ||
             (part == EXT_CSD_PART_CONFIG_ACC_RPMB && !sd->rpmb_part_size)) {
             qemu_log_mask(LOG_GUEST_ERROR,
