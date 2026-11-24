@@ -308,6 +308,27 @@ static void test_rpmb_requires_frames(void)
     emmc_cleanup(&s);
 }
 
+static void test_combined_reset(void)
+{
+    EMMCTest s = {};
+    uint8_t frame[FRAME_SIZE];
+
+    emmc_init(&s);
+    emmc_command(&s, 17, 0, true, 1, true);
+    g_assert_cmphex(qpci_io_readl(s.dev, s.bar, 0x24) & 2, !=, 0);
+    g_assert_cmphex(qpci_io_readw(s.dev, s.bar, 0x30) & 1, !=, 0);
+    /* Command and data reset bits can be requested together. */
+    qpci_io_writeb(s.dev, s.bar, 0x2f, 6);
+    g_assert_cmphex(qpci_io_readl(s.dev, s.bar, 0x24) & 2, ==, 0);
+    g_assert_cmphex(qpci_io_readw(s.dev, s.bar, 0x30) & 1, ==, 0);
+    emmc_command(&s, 17, 0, true, 1, true);
+    emmc_fifo(&s, frame, true);
+    for (unsigned i = 0; i < FRAME_SIZE; i++) {
+        g_assert_cmphex(frame[i], ==, 0x5a);
+    }
+    emmc_cleanup(&s);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -316,5 +337,6 @@ int main(int argc, char **argv)
     qtest_add_func("emmc/rpmb-write-bounds", test_rpmb_write_bounds);
     qtest_add_func("emmc/boot-bounds", test_boot_bounds);
     qtest_add_func("emmc/rpmb-requires-frames", test_rpmb_requires_frames);
+    qtest_add_func("emmc/combined-reset", test_combined_reset);
     return g_test_run();
 }
