@@ -18,10 +18,28 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "migration/vmstate.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/sd/sdhci.h"
 #include "sdhci-internal.h"
+
+/* Keep the original controller stream and append PCI state in version 2. */
+static const VMStateDescription sdhci_pci_vmstate = {
+    .name = "sdhci",
+    .version_id = 2,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        {
+            .name = "controller",
+            .size = sizeof(SDHCIState),
+            .flags = VMS_STRUCT,
+            .vmsd = &sdhci_vmstate,
+        },
+        VMSTATE_STRUCT(pcidev, SDHCIState, 2, vmstate_pci_device, PCIDevice),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const Property sdhci_pci_properties[] = {
     DEFINE_SDHCI_COMMON_PROPERTIES(SDHCIState),
@@ -67,6 +85,7 @@ static void sdhci_pci_class_init(ObjectClass *klass, const void *data)
     device_class_set_props(dc, sdhci_pci_properties);
 
     sdhci_common_class_init(klass, data);
+    dc->vmsd = &sdhci_pci_vmstate;
 }
 
 static const TypeInfo sdhci_pci_types[] = {
