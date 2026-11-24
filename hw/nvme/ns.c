@@ -913,6 +913,7 @@ static void nvme_ns_realize(DeviceState *dev, Error **errp)
     if (nsid == 1 && n->namespace.blkconf.bootindex >= 0 &&
         ns->bootindex >= 0) {
         error_setg(errp, "set bootindex on the namespace, not its controller");
+        nvme_ns_cleanup(ns);
         return;
     }
 
