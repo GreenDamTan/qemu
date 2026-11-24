@@ -342,4 +342,3 @@ static const USB4Tb3Reg tb3_adp_dev_dp_out11_regs[] = {
 static const USB4Tb3Image tb3_adp_dev_dp_out11 = {
     tb3_adp_dev_dp_out11_regs, ARRAY_SIZE(tb3_adp_dev_dp_out11_regs), 0x83,
 };
-

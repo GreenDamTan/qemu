@@ -9,8 +9,10 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qapi/error.h"
 #include "qemu/cutils.h"
 #include "qobject/qdict.h"
+#include "qobject/qjson.h"
 
 #define TP_PATH     "/machine/peripheral/tp0"
 #define TP_DEVFN    (3 << 3)
@@ -1222,7 +1224,8 @@ static char *ns_add(QTestState *qts, const char *props)
     g_autofree char *cmd = g_strdup_printf(
         "{'execute': 'device_add', 'arguments': {'driver': 'nvme-ns', "
         "'bus': 'tp0-nvme1', 'drive': 'disk1', %s}}", props);
-    QDict *rsp = qtest_qmp(qts, cmd);
+    QObject *request = qobject_from_json(cmd, &error_abort);
+    QDict *rsp = qtest_qmp(qts, "%p", request);
     char *err = NULL;
 
     if (qdict_haskey(rsp, "error")) {
