@@ -618,8 +618,9 @@ static int nvme_addr_write(NvmeCtrl *n, hwaddr addr, const void *buf, int size)
 
 static bool nvme_nsid_valid(NvmeCtrl *n, uint32_t nsid)
 {
+    /* usb4-emu: up to NN, which x-nn may lower (nvme_nn()) */
     return nsid &&
-        (nsid == NVME_NSID_BROADCAST || nsid <= NVME_MAX_NAMESPACES);
+        (nsid == NVME_NSID_BROADCAST || nsid <= nvme_nn(n));
 }
 
 static int nvme_check_sqid(NvmeCtrl *n, uint16_t sqid)
@@ -656,10 +657,25 @@ static uint8_t nvme_sq_empty(NvmeSQueue *sq)
     return sq->head == sq->tail;
 }
 
+/*
+ * A Completion Queue Head doorbell value may only release entries that the
+ * controller has posted: it lies in the circular range from the current head
+ * up to and including the tail (NVMe 1.4c Section 4.1; the queue is empty
+ * when head equals tail, Section 4.1.1).
+ */
+static bool nvme_cq_head_valid(NvmeCQueue *cq, uint16_t new_head)
+{
+    uint32_t posted = (cq->tail + cq->size - cq->head) % cq->size;
+    uint32_t released = (new_head + cq->size - cq->head) % cq->size;
+
+    return released <= posted;
+}
+
 static void nvme_irq_check(NvmeCtrl *n)
 {
     PCIDevice *pci = PCI_DEVICE(n);
     uint32_t intms = ldl_le_p(&n->bar.intms);
+    bool level;
 
     if (msix_enabled(pci)) {
         return;
@@ -670,7 +686,12 @@ static void nvme_irq_check(NvmeCtrl *n)
         return;
     }
 
-    if (~intms & n->irq_status) {
+    level = ~intms & n->irq_status;
+    if (unlikely(n->x_hook) && n->x_hook->intx) {
+        /* usb4-emu test hook: may suppress an assertion */
+        level = n->x_hook->intx(n->x_hook_opaque, pci, level);
+    }
+    if (level) {
         pci_irq_assert(pci);
     } else {
         pci_irq_deassert(pci);
@@ -711,11 +732,37 @@ static void nvme_irq_deassert(NvmeCtrl *n, NvmeCQueue *cq)
     }
 }
 
+/*
+ * cq_pending counts the interrupt-enabled completion queues with head !=
+ * tail; it gates the clearing of irq_status for pin-based interrupts. Call
+ * after head or tail moved, with @was_pending the state before the move:
+ * the count follows the transition, whatever the new head value is.
+ */
+static void nvme_cq_update_pending(NvmeCtrl *n, NvmeCQueue *cq,
+                                   bool was_pending)
+{
+    bool pending = cq->head != cq->tail;
+
+    if (pending == was_pending) {
+        return;
+    }
+
+    if (cq->irq_enabled) {
+        n->cq_pending += pending ? 1 : -1;
+    }
+
+    if (!pending) {
+        nvme_irq_deassert(n, cq);
+    }
+}
+
 static void nvme_req_clear(NvmeRequest *req)
 {
     req->ns = NULL;
     req->opaque = NULL;
     req->aiocb = NULL;
+    req->x_token = 0;
+    req->x_hold = 0;
     memset(&req->cqe, 0x0, sizeof(req->cqe));
     req->status = NVME_SUCCESS;
 }
@@ -1570,18 +1617,88 @@ static void nvme_post_cqes(void *opaque)
 
         QTAILQ_INSERT_TAIL(&sq->req_list, req, entry);
     }
+    nvme_cq_update_pending(n, cq, pending);
     if (cq->tail != cq->head) {
-        if (cq->irq_enabled && !pending) {
-            n->cq_pending++;
-        }
-
         nvme_irq_assert(n, cq);
     }
+}
+
+/*
+ * usb4-emu test hook (include/hw/nvme/nvme-test-hook.h). Held requests
+ * sit on their submission queue's x_held list instead of out_req_list.
+ */
+#define NVME_X_HELD_FETCH       0x01    /* before execution */
+#define NVME_X_HELD_COMPLETE    0x02    /* before its completion is posted */
+#define NVME_X_RELEASED         0x80
+
+static void nvme_x_cmd(NvmeRequest *req, NvmeTestCmd *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->token = req->x_token;
+    c->sqid = req->sq->sqid;
+    c->cid = le16_to_cpu(req->cmd.cid);
+    c->opcode = req->cmd.opcode;
+    c->nsid = le32_to_cpu(req->cmd.nsid);
+    c->cdw10 = le32_to_cpu(req->cmd.cdw10);
+    c->cdw11 = le32_to_cpu(req->cmd.cdw11);
+    c->cdw12 = le32_to_cpu(req->cmd.cdw12);
+    c->cdw13 = le32_to_cpu(req->cmd.cdw13);
+    c->cdw14 = le32_to_cpu(req->cmd.cdw14);
+    c->cdw15 = le32_to_cpu(req->cmd.cdw15);
+}
+
+/* Take @req (on out_req_list) out of normal processing: hold or drop. */
+static void nvme_x_take(NvmeRequest *req, NvmeTestAction act, uint8_t stage)
+{
+    NvmeSQueue *sq = req->sq;
+
+    QTAILQ_REMOVE(&sq->out_req_list, req, entry);
+    if (act == NVME_TEST_HOLD) {
+        trace_pci_nvme_x_hold(req->x_token, sq->sqid, nvme_cid(req),
+                              req->cmd.opcode, stage);
+        req->x_hold = stage;
+        QTAILQ_INSERT_TAIL(&sq->x_held, req, entry);
+    } else {
+        trace_pci_nvme_x_drop(req->x_token, sq->sqid, nvme_cid(req),
+                              req->cmd.opcode, stage);
+        QTAILQ_INSERT_TAIL(&sq->req_list, req, entry);
+        if (!nvme_sq_empty(sq)) {
+            qemu_bh_schedule(sq->bh);
+        }
+    }
+}
+
+/* True if the hook took the completion of @req (held or dropped). */
+static bool nvme_x_completing(NvmeCtrl *n, NvmeRequest *req)
+{
+    NvmeTestCmd c;
+    uint16_t status = req->status;
+    uint32_t dw0 = le32_to_cpu(req->cqe.result);
+    NvmeTestAction act;
+
+    if (!n->x_hook->completing) {
+        return false;
+    }
+    nvme_x_cmd(req, &c);
+    act = n->x_hook->completing(n->x_hook_opaque, PCI_DEVICE(n), &c,
+                                &status, &dw0);
+    req->status = status;
+    req->cqe.result = cpu_to_le32(dw0);
+    if (act == NVME_TEST_PASS) {
+        return false;
+    }
+    nvme_sg_unmap(&req->sg);
+    nvme_x_take(req, act, NVME_X_HELD_COMPLETE);
+    return true;
 }
 
 static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 {
     assert(cq->cqid == req->sq->cqid);
+
+    if (unlikely(cq->ctrl->x_hook) && nvme_x_completing(cq->ctrl, req)) {
+        return;
+    }
     trace_pci_nvme_enqueue_req_completion(nvme_cid(req), cq->cqid,
                                           le32_to_cpu(req->cqe.result),
                                           le32_to_cpu(req->cqe.dw1),
@@ -4763,19 +4880,15 @@ static void nvme_cq_notifier(EventNotifier *e)
     NvmeCQueue *cq = container_of(e, NvmeCQueue, notifier);
     NvmeCtrl *n = cq->ctrl;
 
+    bool pending;
+
     if (!event_notifier_test_and_clear(e)) {
         return;
     }
 
+    pending = cq->head != cq->tail;
     nvme_update_cq_head(cq);
-
-    if (cq->tail == cq->head) {
-        if (cq->irq_enabled) {
-            n->cq_pending--;
-        }
-
-        nvme_irq_deassert(n, cq);
-    }
+    nvme_cq_update_pending(n, cq, pending);
 
     qemu_bh_schedule(cq->bh);
 }
@@ -4834,6 +4947,19 @@ static int nvme_init_sq_ioeventfd(NvmeSQueue *sq)
 static void nvme_sq_cancel_inflight(NvmeSQueue *sq, uint16_t status)
 {
     NvmeRequest *r;
+
+    /* usb4-emu test hook: held commands are discarded like the rest. */
+    while (!QTAILQ_EMPTY(&sq->x_held)) {
+        NvmeCtrl *n = sq->ctrl;
+
+        r = QTAILQ_FIRST(&sq->x_held);
+        QTAILQ_REMOVE(&sq->x_held, r, entry);
+        QTAILQ_INSERT_TAIL(&sq->req_list, r, entry);
+        trace_pci_nvme_x_forget(r->x_token, sq->sqid, nvme_cid(r));
+        if (n->x_hook && n->x_hook->dropped) {
+            n->x_hook->dropped(n->x_hook_opaque, PCI_DEVICE(n), r->x_token);
+        }
+    }
 
     while (!QTAILQ_EMPTY(&sq->out_req_list)) {
         r = QTAILQ_FIRST(&sq->out_req_list);
@@ -4912,6 +5038,7 @@ static void __nvme_init_sq(NvmeSQueue *sq)
 
     QTAILQ_INIT(&sq->req_list);
     QTAILQ_INIT(&sq->out_req_list);
+    QTAILQ_INIT(&sq->x_held);
     for (i = 0; i < sq->size; i++) {
         sq->io_req[i].sq = sq;
         QTAILQ_INSERT_TAIL(&(sq->req_list), &sq->io_req[i], entry);
@@ -6990,6 +7117,11 @@ static uint16_t nvme_ns_attachment(NvmeCtrl *n, NvmeRequest *req)
                 return NVME_IOCS_NOT_SUPPORTED | NVME_DNR;
             }
 
+            /* usb4-emu x-nn: never above that controller's NN */
+            if (nsid > nvme_nn(ctrl)) {
+                return NVME_NS_CTRL_LIST_INVALID | NVME_DNR;
+            }
+
             nvme_attach_ns(ctrl, ns);
             nvme_update_dsm_limits(ctrl, ns);
 
@@ -7907,6 +8039,28 @@ static NvmeAtomic *nvme_get_atomic(NvmeCtrl *n, NvmeCmd *cmd)
     return NULL;
 }
 
+/* usb4-emu test hook: tokens are unique across controllers. */
+static uint64_t nvme_x_next_token;
+
+/* usb4-emu test hook: true if it held or dropped the fetched @req. */
+static bool nvme_x_fetched(NvmeCtrl *n, NvmeRequest *req)
+{
+    NvmeTestCmd c;
+    NvmeTestAction act;
+
+    req->x_token = ++nvme_x_next_token;
+    if (!n->x_hook->fetched) {
+        return false;
+    }
+    nvme_x_cmd(req, &c);
+    act = n->x_hook->fetched(n->x_hook_opaque, PCI_DEVICE(n), &c);
+    if (act == NVME_TEST_PASS) {
+        return false;
+    }
+    nvme_x_take(req, act, NVME_X_HELD_FETCH);
+    return true;
+}
+
 static void nvme_process_sq(void *opaque)
 {
     NvmeSQueue *sq = opaque;
@@ -7973,17 +8127,202 @@ static void nvme_process_sq(void *opaque)
             req->atomic_write = cmd_is_atomic;
         }
 
-        status = sq->sqid ? nvme_io_cmd(n, req) :
-            nvme_admin_cmd(n, req);
-        if (status != NVME_NO_COMPLETE) {
-            req->status = status;
-            nvme_enqueue_req_completion(cq, req);
+        if (unlikely(n->x_hook) && nvme_x_fetched(n, req)) {
+            /* usb4-emu test hook: held or dropped */
+        } else {
+            status = sq->sqid ? nvme_io_cmd(n, req) :
+                nvme_admin_cmd(n, req);
+            if (status != NVME_NO_COMPLETE) {
+                req->status = status;
+                nvme_enqueue_req_completion(cq, req);
+            }
         }
 
         if (n->dbbuf_enabled) {
             nvme_update_sq_eventidx(sq);
             nvme_update_sq_tail(sq);
         }
+    }
+}
+
+/* usb4-emu test hook: the first released held request, or NULL. */
+static NvmeRequest *nvme_x_next_released(NvmeCtrl *n)
+{
+    NvmeRequest *req;
+
+    for (uint32_t i = 0; i < n->num_queues; i++) {
+        if (!n->sq[i]) {
+            continue;
+        }
+        QTAILQ_FOREACH(req, &n->sq[i]->x_held, entry) {
+            if (req->x_hold & NVME_X_RELEASED) {
+                return req;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* Execute released commands, queue released completions. */
+static void nvme_x_run(NvmeCtrl *n)
+{
+    NvmeRequest *req;
+
+    while ((req = nvme_x_next_released(n))) {
+        NvmeSQueue *sq = req->sq;
+        NvmeCQueue *cq = n->cq[sq->cqid];
+        uint16_t status;
+
+        QTAILQ_REMOVE(&sq->x_held, req, entry);
+        trace_pci_nvme_x_run(req->x_token, sq->sqid, nvme_cid(req),
+                             req->x_hold & ~NVME_X_RELEASED);
+        if (req->x_hold & NVME_X_HELD_FETCH) {
+            req->x_hold = 0;
+            QTAILQ_INSERT_TAIL(&sq->out_req_list, req, entry);
+            status = sq->sqid ? nvme_io_cmd(n, req) : nvme_admin_cmd(n, req);
+            if (status != NVME_NO_COMPLETE) {
+                req->status = status;
+                nvme_enqueue_req_completion(cq, req);
+            }
+        } else {
+            req->x_hold = 0;
+            QTAILQ_INSERT_TAIL(&cq->req_list, req, entry);
+            qemu_bh_schedule(cq->bh);
+        }
+    }
+}
+
+static void nvme_x_bh(void *opaque)
+{
+    nvme_x_run(opaque);
+}
+
+void nvme_test_release(PCIDevice *dev, uint64_t token)
+{
+    NvmeCtrl *n = NVME(dev);
+    NvmeRequest *req;
+
+    for (uint32_t i = 0; i < n->num_queues; i++) {
+        if (!n->sq[i]) {
+            continue;
+        }
+        QTAILQ_FOREACH(req, &n->sq[i]->x_held, entry) {
+            if (!token || req->x_token == token) {
+                trace_pci_nvme_x_release(req->x_token, i, nvme_cid(req));
+                req->x_hold |= NVME_X_RELEASED;
+            }
+        }
+    }
+    if (n->x_bh) {
+        qemu_bh_schedule(n->x_bh);
+    }
+}
+
+/*
+ * usb4-emu test hook entry points run the controller from outside its own
+ * MMIO handlers and guarded bottom halves (a QMP command, the debug port,
+ * the tunnel slot's bottom half). Engage the device's memory re-entrancy
+ * guard as those do, so a DMA the controller issues into its own BAR0
+ * (a queue placed there) is refused instead of re-entering it, e.g. a
+ * completion landing on CC and resetting the controller under
+ * nvme_post_cqes(). Returns the previous state for nvme_x_guard_end().
+ */
+static bool nvme_x_guard_begin(NvmeCtrl *n)
+{
+    MemReentrancyGuard *g = &DEVICE(n)->mem_reentrancy_guard;
+    bool prev = g->engaged_in_io;
+
+    g->engaged_in_io = true;
+    return prev;
+}
+
+static void nvme_x_guard_end(NvmeCtrl *n, bool prev)
+{
+    DEVICE(n)->mem_reentrancy_guard.engaged_in_io = prev;
+}
+
+bool nvme_test_flush(PCIDevice *dev)
+{
+    NvmeCtrl *n = NVME(dev);
+    uint64_t gen = n->x_reset_gen;
+    bool ok = true;
+    bool guard;
+
+    /*
+     * Each drain polls the AioContext: re-fetch every namespace and
+     * re-check the controller (still realized, not reset) after it.
+     */
+    object_ref(OBJECT(n));
+    guard = nvme_x_guard_begin(n);
+    nvme_x_run(n);
+    for (int i = 1; ok && i <= NVME_MAX_NAMESPACES; i++) {
+        NvmeNamespace *ns = nvme_ns(n, i);
+        bool own = ns && ns != &n->namespace;   /* an nvme-ns device */
+
+        if (!ns) {
+            continue;
+        }
+        if (own) {
+            object_ref(OBJECT(ns));
+        }
+        nvme_ns_drain(ns);
+        if (own) {
+            object_unref(OBJECT(ns));
+        }
+        ok = DEVICE(n)->realized && n->x_reset_gen == gen;
+    }
+    for (uint32_t i = 0; ok && i < n->num_queues; i++) {
+        if (n->cq[i] && !QTAILQ_EMPTY(&n->cq[i]->req_list)) {
+            nvme_post_cqes(n->cq[i]);
+        }
+    }
+    nvme_x_guard_end(n, guard);
+    object_unref(OBJECT(n));
+    return ok;
+}
+
+void nvme_test_reset_controller(PCIDevice *dev)
+{
+    NvmeCtrl *n = NVME(dev);
+
+    if (NVME_CC_EN(ldl_le_p(&n->bar.cc))) {
+        bool guard = nvme_x_guard_begin(n);
+
+        trace_pci_nvme_x_reset(n->x_reset_gen);
+        nvme_ctrl_reset(n, NVME_RESET_CONTROLLER);
+        nvme_x_guard_end(n, guard);
+    }
+}
+
+unsigned nvme_test_held(PCIDevice *dev)
+{
+    NvmeCtrl *n = NVME(dev);
+    NvmeRequest *req;
+    unsigned cnt = 0;
+
+    for (uint32_t i = 0; i < n->num_queues; i++) {
+        if (n->sq[i]) {
+            QTAILQ_FOREACH(req, &n->sq[i]->x_held, entry) {
+                cnt++;
+            }
+        }
+    }
+    return cnt;
+}
+
+void nvme_test_set_hook(PCIDevice *dev, const NvmeTestHookOps *ops,
+                        void *opaque)
+{
+    NvmeCtrl *n = NVME(dev);
+
+    if (!n->x_bh) {
+        n->x_bh = qemu_bh_new_guarded(nvme_x_bh, n,
+                                      &DEVICE(n)->mem_reentrancy_guard);
+    }
+    n->x_hook = ops;
+    n->x_hook_opaque = opaque;
+    if (!ops) {
+        nvme_test_release(dev, 0);
     }
 }
 
@@ -8032,6 +8371,9 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
     NvmeNamespace *ns;
     int i;
 
+    /* usb4-emu test hook: invalidates a nvme_test_flush() in progress */
+    n->x_reset_gen++;
+
     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
         ns = nvme_ns(n, i);
         if (!ns) {
@@ -8063,6 +8405,14 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
             nvme_free_cq(n->cq[i], n);
         }
     }
+
+    /*
+     * The reset deleted every completion queue, so none is pending and no
+     * pin-based interrupt remains (NVMe 1.4c Section 7.3.2 Controller Level
+     * Reset; Section 7.5.1). The line is updated once INTMS is cleared.
+     */
+    n->cq_pending = 0;
+    n->irq_status = 0;
 
     while (!QTAILQ_EMPTY(&n->aer_queue)) {
         NvmeAsyncEvent *event = QTAILQ_FIRST(&n->aer_queue);
@@ -8103,10 +8453,17 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
     stl_le_p(&n->bar.intms, 0);
     stl_le_p(&n->bar.intmc, 0);
     stl_le_p(&n->bar.cc, 0);
+    nvme_irq_check(n);
 
     n->dbbuf_dbs = 0;
     n->dbbuf_eis = 0;
     n->dbbuf_enabled = false;
+
+    /* usb4-emu test hook: the held commands were discarded above. */
+    if (unlikely(n->x_hook) && n->x_hook->reset) {
+        n->x_hook->reset(n->x_hook_opaque, pci_dev,
+                         rst == NVME_RESET_FUNCTION);
+    }
 }
 
 static void nvme_ctrl_shutdown(NvmeCtrl *n)
@@ -8202,7 +8559,9 @@ static int nvme_start_ctrl(NvmeCtrl *n)
             continue;
         }
 
-        if (nvme_csi_supported(n, ns->csi) && !ns->params.detached) {
+        /* usb4-emu x-nn: namespaces above NN stay unattached */
+        if (nvme_csi_supported(n, ns->csi) && !ns->params.detached &&
+            i <= nvme_nn(n)) {
             if (!ns->attached || ns->params.shared) {
                 nvme_attach_ns(n, ns);
             }
@@ -8535,6 +8894,7 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
 
         uint16_t new_head = val & 0xffff;
         NvmeCQueue *cq;
+        bool pending;
 
         qid = (addr - (0x1000 + (1 << 2))) >> 3;
         if (unlikely(nvme_check_cqid(n, qid))) {
@@ -8582,25 +8942,54 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
             return;
         }
 
+        /*
+         * A head that would remove entries the controller has not posted
+         * is an Invalid Doorbell Write Value (NVMe 1.4c Section 4.1 and
+         * Figure 147). It is accepted by default, as it always was; the
+         * x-strict-cq-db property rejects and reports it.
+         */
+        if (unlikely(n->params.x_strict_cq_db &&
+                     !nvme_cq_head_valid(cq, new_head))) {
+            NVME_GUEST_ERR(pci_nvme_ub_db_wr_invalid_cqhead_empty,
+                           "completion queue doorbell write value"
+                           " beyond the posted entries, cqid=%"PRIu32","
+                           " head=%"PRIu16", tail=%"PRIu16","
+                           " new_head=%"PRIu16", ignoring",
+                           qid, cq->head, cq->tail, new_head);
+
+            if (n->outstanding_aers) {
+                nvme_enqueue_event(n, NVME_AER_TYPE_ERROR,
+                                   NVME_AER_INFO_ERR_INVALID_DB_VALUE,
+                                   NVME_LOG_ERROR_INFO);
+            }
+
+            return;
+        }
+
         trace_pci_nvme_mmio_doorbell_cq(cq->cqid, new_head);
+
+        /*
+         * Writing the current head again releases no entry and must not
+         * change the interrupt state. Figure 147 of NVMe 1.4c lists such
+         * a write as a possible Invalid Doorbell Write Value, but it does
+         * not require the error, so it is accepted silently as before.
+         */
+        if (new_head == cq->head) {
+            return;
+        }
 
         /* scheduled deferred cqe posting if queue was previously full */
         if (nvme_cq_full(cq)) {
             qemu_bh_schedule(cq->bh);
         }
 
+        pending = cq->head != cq->tail;
         cq->head = new_head;
         if (!qid && n->dbbuf_enabled) {
             stl_le_pci_dma(pci, cq->db_addr, cq->head, MEMTXATTRS_UNSPECIFIED);
         }
 
-        if (cq->tail == cq->head) {
-            if (cq->irq_enabled) {
-                n->cq_pending--;
-            }
-
-            nvme_irq_deassert(n, cq);
-        }
+        nvme_cq_update_pending(n, cq, pending);
     } else {
         /* Submission queue doorbell write */
 
@@ -8684,9 +9073,47 @@ static void nvme_mmio_write(void *opaque, hwaddr addr, uint64_t data,
     }
 }
 
+void nvme_test_mmio_write(PCIDevice *dev, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    NvmeCtrl *n = NVME(dev);
+    bool guard = nvme_x_guard_begin(n);
+
+    /* As the memory core guards a BAR0 write (see nvme_x_guard_begin) */
+    nvme_mmio_write(n, addr, val, size);
+    nvme_x_guard_end(n, guard);
+}
+
+/* usb4-emu test hook around BAR0 accesses; a direct call without it. */
+static uint64_t nvme_mmio_read_x(void *opaque, hwaddr addr, unsigned size)
+{
+    NvmeCtrl *n = opaque;
+    uint64_t val = nvme_mmio_read(opaque, addr, size);
+
+    if (unlikely(n->x_hook) && n->x_hook->mmio_read) {
+        val = n->x_hook->mmio_read(n->x_hook_opaque, PCI_DEVICE(n), addr,
+                                   size, val);
+    }
+    return val;
+}
+
+static void nvme_mmio_write_x(void *opaque, hwaddr addr, uint64_t data,
+                              unsigned size)
+{
+    NvmeCtrl *n = opaque;
+
+    if (unlikely(n->x_hook) && n->x_hook->mmio_write &&
+        !n->x_hook->mmio_write(n->x_hook_opaque, PCI_DEVICE(n), addr, data,
+                               size)) {
+        trace_pci_nvme_x_mmio_drop(addr, data, size);
+        return;
+    }
+    nvme_mmio_write(opaque, addr, data, size);
+}
+
 static const MemoryRegionOps nvme_mmio_ops = {
-    .read = nvme_mmio_read,
-    .write = nvme_mmio_write,
+    .read = nvme_mmio_read_x,
+    .write = nvme_mmio_write_x,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .impl = {
         .min_access_size = 2,
@@ -8733,6 +9160,11 @@ static bool nvme_check_params(NvmeCtrl *n, Error **errp)
     if (n->namespace.blkconf.blk && n->subsys) {
         error_setg(errp, "subsystem support is unavailable with legacy "
                    "namespace ('drive' property)");
+        return false;
+    }
+
+    if (params->x_nn > NVME_MAX_NAMESPACES) {
+        error_setg(errp, "x-nn must be at most %d", NVME_MAX_NAMESPACES);
         return false;
     }
 
@@ -9339,7 +9771,12 @@ static void nvme_init_ctrl(NvmeCtrl *n, PCIDevice *pci_dev)
 
     id->sqes = (NVME_SQES << 4) | NVME_SQES;
     id->cqes = (NVME_CQES << 4) | NVME_CQES;
-    id->nn = cpu_to_le32(NVME_MAX_NAMESPACES);
+    /*
+     * usb4-emu test property x-nn: report a smaller Number of Namespaces
+     * (some legacy drivers probe every NSID up to NN). Default unchanged.
+     */
+    id->nn = cpu_to_le32(n->params.x_nn ? n->params.x_nn :
+                         NVME_MAX_NAMESPACES);
     id->oncs = cpu_to_le16(NVME_ONCS_WRITE_ZEROES | NVME_ONCS_TIMESTAMP |
                            NVME_ONCS_FEATURES | NVME_ONCS_DSM |
                            NVME_ONCS_COMPARE | NVME_ONCS_COPY |
@@ -9695,6 +10132,16 @@ static void nvme_exit(PCIDevice *pci_dev)
 
     nvme_ctrl_reset(n, NVME_RESET_FUNCTION);
 
+    /* usb4-emu test hook: the reset discarded what it held. */
+    if (n->x_hook && n->x_hook->detach) {
+        n->x_hook->detach(n->x_hook_opaque, pci_dev);
+    }
+    n->x_hook = NULL;
+    if (n->x_bh) {
+        qemu_bh_delete(n->x_bh);
+        n->x_bh = NULL;
+    }
+
     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
         ns = nvme_ns(n, i);
         if (ns) {
@@ -9784,6 +10231,9 @@ static const Property nvme_props[] = {
     DEFINE_PROP_UINT16("atomic.awun", NvmeCtrl, params.atomic_awun, 0),
     DEFINE_PROP_UINT16("atomic.awupf", NvmeCtrl, params.atomic_awupf, 0),
     DEFINE_PROP_BOOL("ocp", NvmeCtrl, params.ocp, false),
+    /* usb4-emu test property; 0 keeps the default (NVME_MAX_NAMESPACES) */
+    DEFINE_PROP_UINT32("x-nn", NvmeCtrl, params.x_nn, 0),
+    DEFINE_PROP_BOOL("x-strict-cq-db", NvmeCtrl, params.x_strict_cq_db, false),
 };
 
 static void nvme_get_smart_warning(Object *obj, Visitor *v, const char *name,
@@ -10470,12 +10920,37 @@ static bool nvme_ctrl_post_load(void *opaque, int version_id, Error **errp)
             continue;
         }
 
-        if (nvme_csi_supported(n, ns->csi) && !ns->params.detached) {
+        /* usb4-emu x-nn: namespaces above NN stay unattached */
+        if (nvme_csi_supported(n, ns->csi) && !ns->params.detached &&
+            i <= nvme_nn(n)) {
             if (!ns->attached || ns->params.shared) {
                 nvme_attach_ns(n, ns);
             }
         }
     }
+
+    /*
+     * Rebuild the pin-based interrupt bookkeeping from the restored queues
+     * instead of trusting the stream: a source without the transition-based
+     * accounting of nvme_cq_update_pending() may send a corrupted (even
+     * negative) cq_pending, which would keep INTx stuck after the next
+     * completion. A queue is pending while head != tail.
+     */
+    n->cq_pending = 0;
+    n->irq_status = 0;
+    for (i = 0; i < n->num_queues; i++) {
+        NvmeCQueue *cq = n->cq[i];
+
+        if (!cq || !cq->irq_enabled || cq->head == cq->tail) {
+            continue;
+        }
+
+        n->cq_pending++;
+        if (cq->vector < 32) {
+            n->irq_status |= 1 << cq->vector;
+        }
+    }
+    nvme_irq_check(n);
 
     /* schedule SQ processing */
     for (i = 0; i < n->num_queues; i++) {
@@ -10614,7 +11089,9 @@ static void nvme_ns_hot_plug(HotplugHandler *hotplug_dev, DeviceState *dev,
             continue;
         }
 
-        if (nvme_csi_supported(ctrl, ns->csi) && !ns->params.detached) {
+        /* usb4-emu x-nn: not above that controller's NN */
+        if (nvme_csi_supported(ctrl, ns->csi) && !ns->params.detached &&
+            nsid <= nvme_nn(ctrl)) {
             nvme_attach_ns(ctrl, ns);
             nvme_update_dsm_limits(ctrl, ns);
 

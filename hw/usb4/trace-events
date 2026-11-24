@@ -1,0 +1,182 @@
+# See docs/devel/tracing.rst for syntax documentation.
+# usb4-emu fabric. Route strings are 64-bit: bit 63 is the CM bit.
+
+# usb4-ctl.c / usb4-fabric.c: ring 0 control packets
+usb4_ctl_tx(const char *kind, unsigned pdf, uint64_t route, unsigned len, const char *dw) "CM->fabric %s pdf %u route 0x%016" PRIx64 " len %u: %s"
+usb4_ctl_tx_req(const char *kind, uint64_t route, const char *cs, unsigned adp, unsigned addr, unsigned size, unsigned seq, const char *dw) "CM->fabric %s req route 0x%016" PRIx64 " cs %s adp %u addr 0x%x size %u seq %u: %s"
+usb4_ctl_tx_bad(unsigned pdf, unsigned len, const char *why) "CM->fabric frame dropped pdf %u len %u: %s"
+usb4_ctl_rx(const char *kind, unsigned pdf, uint64_t route, unsigned len, const char *dw) "fabric->CM %s pdf %u route 0x%016" PRIx64 " len %u: %s"
+usb4_ctl_notify(uint64_t route, const char *name, unsigned event, unsigned info) "notification route 0x%016" PRIx64 " %s (%u) info %u"
+usb4_ctl_notify_from_cm(uint64_t route, const char *name, unsigned event, unsigned info) "notification from CM route 0x%016" PRIx64 " %s (%u) info %u ignored"
+usb4_route_drop(uint64_t route, const char *why) "route 0x%016" PRIx64 " packet dropped: %s"
+usb4_fw_owned_write(uint64_t route, const char *cs, unsigned adp, unsigned addr, unsigned size) "router 0x%" PRIx64 " guest write to %s adapter %u addr 0x%x size %u ignored: owned by the firmware CM"
+usb4_route_lenient(uint64_t route) "route 0x%016" PRIx64 " host router not enumerated yet, processing anyway"
+usb4_req_range(uint64_t route, const char *cs, unsigned adp, unsigned addr, unsigned size, unsigned limit) "router 0x%" PRIx64 " %s adp %u addr 0x%x size %u beyond supported range 0x%x: ERR_ADDR"
+
+# usb4-fabric.c: hot plug events, links, tunnel
+usb4_hotplug_queue(uint64_t route, unsigned adp, int unplug, unsigned qlen) "router 0x%" PRIx64 " adp %u %d (1=unplug) queued, queue %u"
+usb4_hotplug_send(uint64_t route, unsigned adp, int unplug, unsigned retry) "router 0x%" PRIx64 " hot plug event adp %u unplug %d retry %u"
+usb4_hotplug_cancel(uint64_t route, unsigned adp, int unplug) "router 0x%" PRIx64 " adp %u unplug %d cancels pending opposite event"
+usb4_hotplug_overflow(uint64_t route, unsigned adp, int unplug) "router 0x%" PRIx64 " adp %u unplug %d: event queue full"
+usb4_hotplug_ack(uint64_t route, unsigned adp, unsigned pg, int match) "router 0x%" PRIx64 " HP_ACK adp %u pg %u matched %d"
+usb4_hotplug_suppressed(uint64_t route, unsigned adp, int unplug) "router 0x%" PRIx64 " adp %u unplug %d not sent (hot plug events disabled)"
+usb4_link(uint64_t route, unsigned port, const char *state) "router 0x%" PRIx64 " USB4 port %u link %s"
+usb4_tunnel_inputs(uint64_t route, int att, int lanes, int hr, int dr, int pd, int pu, int he, int de, int ut) "router 0x%" PRIx64 " attached %d lanes %d parent-ready %d dev-ready %d path-down %d path-up %d parent-PE %d dev-PE %d upstream-tunnel %d"
+usb4_tunnel_path(uint64_t route, const char *down, const char *up) "router 0x%" PRIx64 " path down: %s; path up: %s"
+usb4_tunnel_transition(uint64_t route, const char *state, int reason) "router 0x%" PRIx64 " PCIe tunnel %s reason %d (0 up, 1 admin-down, 2 eject, 3 surprise)"
+usb4_fabric_new(unsigned nports, unsigned vid, unsigned pid, uint64_t uuid) "host router %u USB4 ports vendor 0x%04x product 0x%04x uuid 0x%016" PRIx64
+usb4_fabric_reset(void) "fabric reset"
+usb4_fabric_host_reset(unsigned pending) "host interface reset, %u hot plug events dropped"
+usb4_attach(uint64_t route, uint64_t uuid, unsigned n) "router 0x%" PRIx64 " uuid 0x%016" PRIx64 " n %u (attach: downstream ports; uuid 0: detach of n routers)"
+
+# usb4-router.c: configuration spaces and operations
+usb4_router_reset(uint64_t route, int host) "router 0x%" PRIx64 " (host %d) configuration spaces reset"
+usb4_router_state(uint64_t route, const char *what, unsigned val) "router 0x%" PRIx64 " %s = %u"
+usb4_tb3_eeprom(uint64_t route, const char *what, unsigned cmd, unsigned addr) "router 0x%" PRIx64 " EEPROM %s cmd 0x%02x addr 0x%04x"
+usb4_tb3_dma_port(uint64_t route, unsigned cmd, unsigned dwords, unsigned addr, unsigned status) "router 0x%" PRIx64 " DMA port cmd %u dwords %u flash byte 0x%x status %u"
+usb4_cfg_internal(const char *op, uint64_t route, const char *cs, unsigned adp, unsigned off, unsigned n, int ok) "internal %s route 0x%" PRIx64 " %s adp %u off 0x%x n %u ok %d"
+usb4_cs_write(uint64_t route, const char *cs, unsigned adp, unsigned off, uint32_t old, uint32_t val) "router 0x%" PRIx64 " %s adp %u dw 0x%x: 0x%08x -> 0x%08x"
+usb4_ro_write(uint64_t route, const char *cs, unsigned adp, unsigned off, uint32_t val, uint32_t stored) "router 0x%" PRIx64 " %s adp %u dw 0x%x: read-only bits ignored, wrote 0x%08x kept 0x%08x"
+usb4_unhandled_read(uint64_t route, const char *cs, unsigned adp, unsigned off, uint32_t val) "router 0x%" PRIx64 " %s adp %u dw 0x%x: unhandled read 0x%08x"
+usb4_unhandled_write(uint64_t route, const char *cs, unsigned adp, unsigned off, uint32_t val) "router 0x%" PRIx64 " %s adp %u dw 0x%x: unhandled write 0x%08x (stored)"
+usb4_path(uint64_t route, unsigned adp, unsigned hop, uint32_t dw0, uint32_t dw1) "router 0x%" PRIx64 " adp %u path HopID %u: 0x%08x 0x%08x"
+usb4_router_op(uint64_t route, unsigned op, uint32_t meta, unsigned status, int ons) "router 0x%" PRIx64 " router operation 0x%x metadata 0x%08x status %u not-supported %d"
+usb4_port_op(uint64_t route, unsigned adp, uint32_t op, uint32_t result, int local) "router 0x%" PRIx64 " adp %u port operation 0x%08x -> 0x%08x local %d"
+usb4_port_sb(uint64_t route, unsigned adp, unsigned target, unsigned index, unsigned reg, unsigned len, int wnr, unsigned rlen, int status) "router 0x%" PRIx64 " adp %u SB target %u index %u reg %u len %u write %d -> len %u status %d (2 no response, 1 result code)"
+usb4_lane_bond(uint64_t route, unsigned adp, int ok, const char *why) "router 0x%" PRIx64 " adp %u lane bonding ok %d: %s"
+usb4_lane_state(uint64_t route, unsigned adp, const char *what) "router 0x%" PRIx64 " adp %u lane %s"
+usb4_port_dpr(uint64_t route, unsigned adp, int dpr) "router 0x%" PRIx64 " adp %u Downstream Port Reset %d"
+# Use with: -trace 'usb4_*' -D <logfile>
+
+# usb4-host.c
+usb4_host_realize(const char *profile, unsigned ports, unsigned paths, bool express, bool msi, bool msix) "profile %s usb4-ports %u total-paths %u express %d msi %d msix %d"
+usb4_host_reset(const char *why) "reset: %s"
+usb4_host_mmio_read(uint64_t off, const char *reg, uint32_t val) "rd 0x%05" PRIx64 " %s -> 0x%08" PRIx32
+usb4_host_mmio_write(uint64_t off, const char *reg, uint32_t val) "wr 0x%05" PRIx64 " %s <- 0x%08" PRIx32
+usb4_host_mmio_unimpl_read(uint64_t off) "UNIMPLEMENTED rd 0x%05" PRIx64 " -> 0"
+usb4_host_mmio_unimpl_write(uint64_t off, uint32_t val) "UNIMPLEMENTED wr 0x%05" PRIx64 " <- 0x%08" PRIx32 " (dropped)"
+usb4_host_ring_config(const char *dir, unsigned ring, uint64_t base, unsigned size, unsigned bufsz, uint32_t ctrl) "%s ring %u base 0x%" PRIx64 " size %u bufsz %u ctrl 0x%08" PRIx32
+usb4_host_ring_enable(const char *dir, unsigned ring, bool on, bool raw) "%s ring %u valid %d raw %d"
+usb4_host_ring_index_reset(const char *dir, unsigned ring, const char *why) "%s ring %u indices reset (%s)"
+usb4_host_tx_doorbell(unsigned ring, unsigned pi, unsigned ci) "TX ring %u producer %u consumer %u"
+usb4_host_rx_doorbell(unsigned ring, unsigned pi, unsigned ci) "RX ring %u producer %u consumer(host) %u"
+usb4_host_tx_desc(unsigned ring, unsigned idx, uint64_t addr, unsigned len, unsigned eof, unsigned sof, uint32_t dw2) "TX ring %u desc %u buf 0x%" PRIx64 " len %u eof_pdf %u sof_pdf %u dw2 0x%08" PRIx32
+usb4_host_tx_done(unsigned ring, unsigned idx, bool rs, bool ie, unsigned new_ci) "TX ring %u desc %u done rs %d ie %d consumer now %u"
+usb4_host_rx_done(unsigned ring, unsigned idx, uint64_t addr, unsigned len, unsigned pdf, bool overflow, uint32_t dw2, unsigned new_pi) "RX ring %u desc %u buf 0x%" PRIx64 " len %u eof_pdf %u overflow %d dw2 0x%08" PRIx32 " producer now %u"
+usb4_host_dma_error(const char *what, uint64_t addr, unsigned len) "DMA error on %s addr 0x%" PRIx64 " len %u"
+usb4_host_ring_error(const char *dir, unsigned ring, const char *what) "%s ring %u: %s"
+usb4_host_frame_tx(unsigned pdf, unsigned len, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) "ring0 TX -> fabric pdf %u len %u: %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+usb4_host_frame_rx(unsigned pdf, unsigned len, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) "ring0 RX <- fabric pdf %u len %u: %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+usb4_host_frame_decode(const char *dir, const char *type, uint64_t route, bool cm, unsigned cs, unsigned adapter, unsigned addr, unsigned dwords, unsigned seq) "ring0 %s %s route 0x%016" PRIx64 " cm %d cs %u adapter %u addr 0x%x dwords %u seq %u"
+usb4_host_frame_data(const char *dir, unsigned idx, uint32_t dw) "ring0 %s  dw[%u] = 0x%08" PRIx32
+usb4_host_frame_drop(const char *why, unsigned pdf, unsigned len) "ring0 RX frame dropped (%s) pdf %u len %u"
+usb4_host_fifo(unsigned depth, const char *what) "ring0 RX fifo depth %u (%s)"
+usb4_host_irq_status_set(unsigned cause, bool masked_in, uint32_t isr0, uint32_t isr1) "status set cause %u unmasked %d isr 0x%08" PRIx32 " 0x%08" PRIx32
+usb4_host_irq_status_clear(unsigned word, uint32_t bits, const char *how) "status word %u cleared 0x%08" PRIx32 " by %s"
+usb4_host_irq_notify(const char *mode, unsigned vector, unsigned cause) "interrupt %s vector %u cause %u"
+usb4_host_irq_intx(int level) "INTx level %d"
+usb4_host_vacancy(unsigned ring, unsigned unused, bool status) "RX ring %u unused %u vacancy %d"
+usb4_host_no_fabric(const char *what) "no fabric (stub build?): %s"
+usb4_host_port_claim(unsigned port, const char *dev) "USB4 port %u <- %s"
+usb4_host_port_release(unsigned port) "USB4 port %u released"
+
+# usb4-device.c
+usb4_device_realize(const char *id, unsigned port, const char *dialect, const char *drive) "device router %s on port %u dialect %s drive %s"
+usb4_device_unrealize(const char *id, unsigned port) "device router %s removed from port %u"
+usb4_device_chain(const char *id, const char *parent, unsigned port, const char *state) "device router %s parent %s downstream port %u: %s"
+usb4_device_cable(const char *id, int in) "device router %s: cable in=%d (x-cable)"
+
+# usb4-tunnel-port.c
+usb4_tp_set_state(const char *port, const char *state, const char *reason, int ep_state) "%s: tunnel %s (%s), endpoint state %d"
+usb4_tp_gate(const char *port, int closed, int dma_open, int64_t host_ns, int64_t vm_ns) "%s: access gate closed=%d dma_open=%d host_ns=%" PRId64 " vm_ns=%" PRId64
+usb4_tp_gate_ones(const char *port, const char *window, int on, uint64_t base, uint64_t size) "%s: all-ones %s window on=%d base=0x%" PRIx64 " size=0x%" PRIx64
+usb4_tp_bh(const char *port, int tunnel_up, int ep_state, uint64_t gen, int awaiting_ack, int dismissed) "%s: up=%d ep_state=%d gen=%" PRIu64 " awaiting_ack=%d dismissed=%d"
+usb4_tp_quiesce(const char *port, uint64_t gen) "%s: quiesce endpoint gen %" PRIu64 " (cutoff)"
+usb4_tp_guest_unplug(const char *port, uint64_t gen, const char *step) "%s: guest turned the slot off, gen %" PRIu64 ": %s"
+usb4_tp_guest_power(const char *port, uint64_t gen) "%s: guest changed slot power, gen %" PRIu64 ": deferred"
+usb4_tp_parked(const char *port, const char *running) "%s: lifecycle work parked while %s runs"
+usb4_tp_stale(const char *port, uint64_t gen, const char *stage) "%s: gen %" PRIu64 " changed during %s, re-evaluating"
+usb4_tp_eject_request(const char *port, uint64_t gen) "%s: eject request for gen %" PRIu64
+usb4_tp_eject_timeout(const char *port, uint64_t gen, uint64_t cur) "%s: eject timeout for gen %" PRIu64 " (current %" PRIu64 ")"
+usb4_tp_surprise(const char *port, uint64_t gen) "%s: surprise removal of gen %" PRIu64
+usb4_tp_removed(const char *port, uint64_t gen, int dismissed) "%s: endpoint gen %" PRIu64 " removed, dismissed=%d"
+usb4_tp_empty_ack(const char *port) "%s: guest acknowledged empty slot"
+usb4_tp_settle_wait(const char *port, int64_t remaining_ms) "%s: waiting for empty-slot ack, %" PRId64 " ms left"
+usb4_tp_insert(const char *port, uint64_t gen, const char *drive, const char *serial, int cold) "%s: insert endpoint gen %" PRIu64 " drive=%s serial=%s cold=%d"
+usb4_tp_power_retry(const char *port, uint64_t gen, unsigned left) "%s: slot re-armed while gen %" PRIu64 " is unpowered: attention button again (%u retries left)"
+usb4_tp_insert_failed(const char *port, const char *err) "%s: insert failed: %s"
+usb4_tp_dock(const char *port, uint64_t gen, const char *netdev, const char *usb) "%s: dock gen %" PRIu64 " nic-netdev=%s usb=%s"
+usb4_tp_switch(const char *port, uint64_t gen, int dock, unsigned ndfp) "%s: PCIe switch gen %" PRIu64 " dock %d, %u hot-plug downstream ports for daisy chaining"
+usb4_dsp_register(const char *dsp, const char *dev, unsigned dport, int on) "%s: PCIe Down adapter target of %s downstream port %u registered %d"
+usb4_tp_slot_write(const char *port, uint32_t addr, uint32_t val, int len, uint16_t sltctl, uint16_t sltsta) "%s: cfg write 0x%x=0x%x/%d sltctl=0x%04x sltsta=0x%04x"
+
+# usb4-acpi.c
+usb4_acpi_tunnel_port(const char *port, const char *host_path) "%s: _DSD usb4-host-interface=%s"
+usb4_acpi_sb_osc(int generic) "_SB._OSC emitted, generic host present=%d"
+
+# usb4-tunnel-bridge.c
+usb4_tb_claimed(const char *bridge, uint8_t state) "%s: guest slot command (state %u) claims the slot"
+usb4_tb_autoenable(const char *bridge) "%s: shpc-autoenable: slot Enabled on insertion"
+usb4_tb_root(const char *bridge, const char *stage, uint64_t gen, int present, int powered, int hidden) "%s: %s gen %" PRIu64 " present=%d powered=%d hidden=%d"
+usb4_tb_root_restored(const char *bridge, const char *function) "%s: restored the configuration of %s"
+
+# usb4-fabric-usb3.c, usb4-usb3.c: USB3 Gen X tunnel
+usb4_usb3_inputs(uint64_t route, int att, int lanes, int hr, int dr, int pd, int pu, int he, int de, int ut) "router 0x%" PRIx64 " attached %d lanes %d parent-ready %d dev-ready(CV,CR,UTO) %d path-down %d path-up %d parent-PE %d dev-PE %d upstream-tunnel %d"
+usb4_usb3_path(uint64_t route, const char *down, const char *up) "router 0x%" PRIx64 " USB3 path down: %s; path up: %s"
+usb4_usb3_transition(uint64_t route, const char *state, int reason) "router 0x%" PRIx64 " USB3 tunnel %s reason %d (0 up, 1 admin-down, 2 eject, 3 surprise)"
+usb4_usb3_want(const char *usbdev, int attach) "USB device %s: tunnel wants attached=%d"
+usb4_usb3_apply(const char *usbdev, const char *action) "USB device %s: %s"
+usb4_usb3_acpi(const char *xhci, unsigned xhci_port, unsigned usb4_port, const char *host) "%s RHUB port %u (USB4 port %u) _DSD usb4-host-interface=%s"
+
+# usb4-icm.c (emulated Alpine Ridge firmware CM, docs/ICM-PROTOCOL.md)
+usb4_icm_cmd(unsigned code, unsigned flags, unsigned ndw, const char *dw) "ICM command 0x%02x flags 0x%02x dwords %u: %s"
+usb4_icm_bad_frame(unsigned len, const char *why) "ICM command frame len %u: %s"
+usb4_icm_driver_ready(unsigned security, bool rtd3, unsigned acl) "ICM driver ready: security %u rtd3 %d boot ACL slots %u"
+usb4_icm_connected(unsigned link, unsigned id, unsigned key, bool approved, uint64_t uid) "ICM event device connected link %u id %u key 0x%x approved %d uid 0x%016" PRIx64
+usb4_icm_disconnected(unsigned link) "ICM event device disconnected link %u"
+usb4_icm_get_route(unsigned link, unsigned depth, uint64_t route, bool ok) "ICM get route link %u depth %u -> route 0x%" PRIx64 " ok %d"
+usb4_icm_approve(unsigned link, const char *result) "ICM approve link %u: %s"
+usb4_icm_boot_acl(bool write) "ICM boot ACL write %d"
+usb4_icm_mailbox(unsigned cmd, uint32_t data, bool ok) "ICM mailbox command 0x%02x data 0x%08" PRIx32 " ok %d"
+usb4_icm_state(unsigned port, const char *what) "ICM port %u: %s"
+usb4_icm_hotplug(uint64_t route, unsigned adapter, bool unplug, const char *action) "ICM hot plug router 0x%" PRIx64 " adapter %u unplug %d: %s"
+usb4_icm_reset(void) "ICM reset: host router configured, driver not ready"
+usb4_icm_cmd_dropped(unsigned code, const char *why) "ICM command 0x%02x dropped: %s"
+usb4_icm_silent(bool on) "ICM silent %d"
+usb4_host_mailbox(uint32_t cmd, bool ok) "NHI inbound mailbox command 0x%08" PRIx32 " ok %d"
+usb4_host_power(bool on, bool force) "tb3 controller power %d (force power %d)"
+usb4_host_power_state(const char *what) "NHI %s"
+usb4_host_icl_vs(const char *what, uint32_t val) "Ice Lake VS_CAP %s 0x%08x"
+usb4_host_usb_fallback(unsigned port, const char *what) "USB4 port %u USB mode: %s"
+
+# usb4-preos.c
+usb4_preos_start(unsigned ndr) "pre-OS firmware CM: %u device router(s)"
+usb4_preos_router(uint64_t route, unsigned depth) "pre-OS firmware CM: router 0x%" PRIx64 " depth %u enumerated, bonded, PCIe paths enabled"
+usb4_preos_end(void) "pre-OS firmware CM: OS took over the host interface"
+
+# usb4-harness.c (test harness, docs/HARNESS.md); *_ns: QEMU_CLOCK_HOST and QEMU_CLOCK_VIRTUAL
+usb4_tp_retrain(const char *port, uint64_t gen, const char *step) "%s: link retrain of gen %" PRIu64 ": %s"
+usb4_tp_cutoff(const char *port, uint64_t gen, int64_t host_ns, int64_t vm_ns) "%s: stage 2 complete for gen %" PRIu64 " host_ns=%" PRId64 " vm_ns=%" PRId64
+usb4_tp_namespace(const char *port, uint64_t gen, uint64_t nsid, const char *drive) "%s: gen %" PRIu64 " namespace %" PRIu64 " drive=%s"
+usb4_h_rules(const char *port, unsigned n) "%s: %u fault rules"
+usb4_h_attach(const char *port, const char *type) "%s: hooked %s"
+usb4_h_fire(const char *port, unsigned rule, const char *at, uint64_t token, uint8_t opc, uint32_t code, const char *acts, int64_t host_ns, int64_t vm_ns) "%s: rule %u fired at %s token=%" PRIu64 " opc=0x%x code=0x%x acts=%s host_ns=%" PRId64 " vm_ns=%" PRId64
+usb4_h_hold(const char *port, uint64_t token, int64_t deadline_ms, const char *release, const char *tag) "%s: hold token %" PRIu64 " deadline_ms=%" PRId64 " release=%s tag=%s"
+usb4_h_release(const char *port, uint64_t token, const char *why) "%s: release token %" PRIu64 " (%s)"
+usb4_h_hang(const char *port, const char *mode) "%s: controller hang %s"
+usb4_h_csts(const char *port, uint32_t real, uint32_t shown) "%s: CSTS 0x%x shown as 0x%x"
+usb4_h_defer(const char *port, uint32_t cc, const char *step) "%s: disable CC=0x%x %s"
+usb4_h_flush(const char *port, const char *what) "%s: %s"
+usb4_h_reset(const char *port) "%s: endpoint function reset, controller shadow cleared"
+usb4_h_marker(const char *port, uint64_t n, uint32_t val, int64_t host_ns, int64_t vm_ns) "%s: marker doorbell #%" PRIu64 " value=0x%x host_ns=%" PRId64 " vm_ns=%" PRId64
+usb4_h_intx_drop(const char *port, uint64_t n) "%s: INTx assertion %" PRIu64 " suppressed"
+
+# usb4-debug-port.c
+usb4_dbg_stage(uint64_t seq, uint32_t code, uint32_t arg, int64_t host_ns, int64_t vm_ns) "stage #%" PRIu64 " code=0x%x arg=0x%x host_ns=%" PRId64 " vm_ns=%" PRId64
+usb4_dbg_marker(uint64_t seq, uint64_t value, int64_t host_ns, int64_t vm_ns) "marker #%" PRIu64 " value=0x%" PRIx64 " host_ns=%" PRId64 " vm_ns=%" PRId64
+
+# usb4-fault.c
+usb4_fault_fire(unsigned rule, unsigned pdf, size_t len, const char *acts, int64_t vm_ns) "reply fault rule %u fired: pdf %u len %zu acts=%s vm_ns=%" PRId64
+usb4_fault_deliver(unsigned pdf, size_t len, const char *what, int64_t vm_ns) "reply fault: pdf %u len %zu %s vm_ns=%" PRId64
+usb4_fault_reset(const char *kind) "injected host reset: %s"
+usb4_fault_cable(const char *id, int in, const char *why) "cable of %s in=%d not changed: %s"

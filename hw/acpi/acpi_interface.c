@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "hw/acpi/acpi_dev_interface.h"
 #include "hw/acpi/acpi_aml_interface.h"
+#include "hw/acpi/pcihp.h"
 #include "qemu/module.h"
 
 static void register_types(void)
@@ -15,9 +16,15 @@ static void register_types(void)
         .parent        = TYPE_INTERFACE,
         .class_size = sizeof(AcpiDevAmlIfClass),
     };
-
+    /* Always registered: devices list it whether or not pcihp is built. */
+    static const TypeInfo acpi_pcihp_slot_owner_info = {
+        .name          = TYPE_ACPI_PCIHP_SLOT_OWNER,
+        .parent        = TYPE_INTERFACE,
+        .class_size    = sizeof(AcpiPciHpSlotOwnerClass),
+    };
 
     type_register_static(&acpi_dev_if_info);
+    type_register_static(&acpi_pcihp_slot_owner_info);
     type_register_static(&acpi_dev_aml_if_info);
 }
 

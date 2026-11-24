@@ -27,6 +27,8 @@
 #ifndef QEMU_SYSTEM_RESET_H
 #define QEMU_SYSTEM_RESET_H
 
+#include "qemu/notify.h"
+
 #include "hw/core/resettable.h"
 #include "qapi/qapi-events-run-state.h"
 
@@ -123,5 +125,15 @@ void qemu_unregister_reset(QEMUResetHandler *func, void *opaque);
  * model, don't use this function. Use qemu_system_reset_request().
  */
 void qemu_devices_reset(ResetType type);
+
+/**
+ * qemu_add_post_reset_notifier: run @n after every machine reset
+ *
+ * The notifier runs once all devices have completed every reset phase,
+ * before the CPUs execute again, so it may realize devices (which no
+ * reset phase may do). @data is NULL.
+ */
+void qemu_add_post_reset_notifier(Notifier *n);
+void qemu_remove_post_reset_notifier(Notifier *n);
 
 #endif

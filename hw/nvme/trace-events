@@ -223,7 +223,17 @@ pci_nvme_ub_mmiord_invalid_ofs(uint64_t offset) "MMIO read beyond last register,
 pci_nvme_ub_db_wr_misaligned(uint64_t offset) "doorbell write not 32-bit aligned, offset=0x%"PRIx64", ignoring"
 pci_nvme_ub_db_wr_invalid_cq(uint32_t qid) "completion queue doorbell write for nonexistent queue, cqid=%"PRIu32", ignoring"
 pci_nvme_ub_db_wr_invalid_cqhead(uint32_t qid, uint16_t new_head) "completion queue doorbell write value beyond queue size, cqid=%"PRIu32", new_head=%"PRIu16", ignoring"
+pci_nvme_ub_db_wr_invalid_cqhead_empty(uint32_t qid, uint16_t head, uint16_t tail, uint16_t new_head) "completion queue doorbell write value beyond the posted entries, cqid=%"PRIu32", head=%"PRIu16", tail=%"PRIu16", new_head=%"PRIu16", ignoring"
 pci_nvme_ub_db_wr_invalid_sq(uint32_t qid) "submission queue doorbell write for nonexistent queue, sqid=%"PRIu32", ignoring"
 pci_nvme_ub_db_wr_invalid_sqtail(uint32_t qid, uint16_t new_tail) "submission queue doorbell write value beyond queue size, sqid=%"PRIu32", new_head=%"PRIu16", ignoring"
 pci_nvme_ub_unknown_css_value(void) "unknown value in cc.css field"
 pci_nvme_ub_too_many_mappings(void) "too many prp/sgl mappings"
+
+# usb4-emu test hook (include/hw/nvme/nvme-test-hook.h); stage 1 fetch, 2 completion
+pci_nvme_x_hold(uint64_t token, uint16_t sqid, uint16_t cid, uint8_t opc, int stage) "token %"PRIu64" sqid %"PRIu16" cid %"PRIu16" opc 0x%"PRIx8" held at stage %d"
+pci_nvme_x_drop(uint64_t token, uint16_t sqid, uint16_t cid, uint8_t opc, int stage) "token %"PRIu64" sqid %"PRIu16" cid %"PRIu16" opc 0x%"PRIx8" dropped at stage %d"
+pci_nvme_x_release(uint64_t token, uint32_t sqid, uint16_t cid) "token %"PRIu64" sqid %"PRIu32" cid %"PRIu16" released"
+pci_nvme_x_run(uint64_t token, uint16_t sqid, uint16_t cid, int stage) "token %"PRIu64" sqid %"PRIu16" cid %"PRIu16" resumes after stage %d"
+pci_nvme_x_forget(uint64_t token, uint16_t sqid, uint16_t cid) "token %"PRIu64" sqid %"PRIu16" cid %"PRIu16" held command discarded by reset"
+pci_nvme_x_mmio_drop(uint64_t addr, uint64_t data, unsigned size) "addr 0x%"PRIx64" data 0x%"PRIx64" size %u: write dropped by the test hook"
+pci_nvme_x_reset(uint64_t gen) "controller reset by the test hook (reset generation %"PRIu64")"

@@ -114,6 +114,21 @@ void pcie_cap_slot_write_config(PCIDevice *dev,
                                 uint32_t addr, uint32_t val, int len);
 int pcie_cap_slot_post_load(void *opaque, int version_id);
 void pcie_cap_slot_push_attention_button(PCIDevice *dev);
+void pcie_cap_slot_surprise_remove(PCIDevice *dev);
+/* Apply the Slot Control power state to the devices below the slot. */
+void pcie_cap_update_power(PCIDevice *hotplug_dev);
+/* Signal the Command Completed held back by PCIESlot.defer_slot_effects. */
+void pcie_cap_slot_complete_deferred(PCIDevice *dev);
+void pcie_cap_slot_enable_dllsc(PCIDevice *dev);
+/* Link down or back up behind an occupied slot: DLLLA, and DLLSC if on. */
+void pcie_cap_slot_link_change(PCIDevice *dev, bool up);
+/*
+ * Report the slot's adapter present (power and link up) or absent, as
+ * when the device tree behind the port is powered up or down while the
+ * QEMU devices stay; signals Presence Detect Changed (and Data Link
+ * Layer State Changed when enabled) if @notify.
+ */
+void pcie_cap_slot_set_presence(PCIDevice *dev, bool present, bool notify);
 void pcie_cap_slot_enable_power(PCIDevice *dev);
 
 void pcie_cap_root_init(PCIDevice *dev);

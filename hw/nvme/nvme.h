@@ -23,6 +23,7 @@
 #include "hw/block/block.h"
 
 #include "block/nvme.h"
+#include "hw/nvme/nvme-test-hook.h"
 
 #define NVME_MAX_CONTROLLERS 256
 #define NVME_MAX_NAMESPACES  256
@@ -450,6 +451,9 @@ typedef struct NvmeRequest {
     BlockAcctCookie         acct;
     NvmeSg                  sg;
     bool                    atomic_write;
+    /* usb4-emu test hook (nvme-test-hook.h); unused without a hook */
+    uint64_t                x_token;
+    uint8_t                 x_hold;     /* NVME_X_HELD_* */
     QTAILQ_ENTRY(NvmeRequest)entry;
     /*
      * If you add a new field here, please make sure to update
@@ -526,6 +530,8 @@ typedef struct NvmeSQueue {
     NvmeRequest *io_req;
     QTAILQ_HEAD(, NvmeRequest) req_list;
     QTAILQ_HEAD(, NvmeRequest) out_req_list;
+    /* usb4-emu test hook: commands held by it (nvme-test-hook.h) */
+    QTAILQ_HEAD(, NvmeRequest) x_held;
     QTAILQ_ENTRY(NvmeSQueue) entry;
 } NvmeSQueue;
 
@@ -586,6 +592,14 @@ typedef struct NvmeParams {
     uint16_t atomic_awun;
     uint16_t atomic_awupf;
     bool     atomic_dn;
+
+    /* usb4-emu test property: Identify Controller NN (0: default) */
+    uint32_t x_nn;
+    /*
+     * Reject CQ head doorbell writes beyond the tail as Invalid Doorbell
+     * Write Value (off: accepted, as upstream does)
+     */
+    bool     x_strict_cq_db;
 } NvmeParams;
 
 typedef struct NvmeCtrl {
@@ -684,12 +698,32 @@ typedef struct NvmeCtrl {
 
     /* Migration-related stuff */
     Error *migration_blocker;
+
+    /*
+     * usb4-emu test hook (include/hw/nvme/nvme-test-hook.h). NULL by
+     * default; then none of the hook code runs. Not migrated: the hook is
+     * only installed on endpoints behind usb4-emu's tunnel bridges, which
+     * block migration.
+     */
+    const NvmeTestHookOps *x_hook;
+    void            *x_hook_opaque;
+    uint64_t        x_reset_gen;    /* counts resets */
+    QEMUBH          *x_bh;
 } NvmeCtrl;
 
 typedef enum NvmeResetType {
     NVME_RESET_FUNCTION   = 0,
     NVME_RESET_CONTROLLER = 1,
 } NvmeResetType;
+
+/*
+ * Number of Namespaces (Identify Controller NN): the highest NSID the
+ * controller accepts. usb4-emu test property x-nn lowers it.
+ */
+static inline uint32_t nvme_nn(NvmeCtrl *n)
+{
+    return n->params.x_nn ? n->params.x_nn : NVME_MAX_NAMESPACES;
+}
 
 static inline NvmeNamespace *nvme_ns(NvmeCtrl *n, uint32_t nsid)
 {

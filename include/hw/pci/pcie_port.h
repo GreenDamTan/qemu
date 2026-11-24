@@ -66,6 +66,24 @@ struct PCIESlot {
     /* broken ACPI hotplug compat knob to preserve 6.1 ABI intact */
     bool        hide_native_hotplug_cap;
 
+    /*
+     * Optional: called on a guest Slot Control write that would change the
+     * power of the devices below the slot (stock: pci_set_power(), which
+     * resets them) or, with @unplug, remove them because the slot was
+     * powered off with the power indicator off (stock: unrealize). Return
+     * true to take over those device side effects, e.g. to run them from
+     * a bottom half; Slot Status is still updated as in the stock path.
+     */
+    bool (*defer_slot_effects)(PCIESlot *s, bool unplug);
+    /*
+     * A deferred power change also defers Command Completed (PCIe Base
+     * 4.0 6.7.3.2: the port sets it after carrying out the command), so
+     * the guest cannot reach the devices before the power is applied.
+     * The owner calls pcie_cap_slot_complete_deferred() when done. A newer
+     * Slot Control command or a slot reset supersedes the pending one.
+     */
+    bool cc_deferred;
+
     QLIST_ENTRY(PCIESlot) next;
 };
 

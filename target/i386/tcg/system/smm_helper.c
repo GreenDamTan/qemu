@@ -20,6 +20,7 @@
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
+#include "exec/cputlb.h"
 #include "exec/log.h"
 #include "tcg/helper-tcg.h"
 
@@ -156,6 +157,17 @@ void do_smm_enter(X86CPU *cpu)
 
     env->msr_smi_count++;
     env->hflags |= HF_SMM_MASK;
+    /*
+     * The softmmu TLB has no SMM index: each entry keeps the address space
+     * (SMRAM or normal memory, chosen by MemTxAttrs.secure) that was in
+     * effect when it was filled. The CR0/CR4 updates below flush only when
+     * paging-related bits change, and an SMI taken in real mode changes
+     * none (CR0.PE and PG are already clear). A stale entry then sends the
+     * first fetch at SMBASE + 0x8000 to whatever normal memory decodes
+     * there (the VGA window for SMBASE 0xa0000) instead of SMRAM. Flush on
+     * every SMM transition.
+     */
+    tlb_flush(CPU(cpu));
     if (env->hflags2 & HF2_NMI_MASK) {
         env->hflags2 |= HF2_SMM_INSIDE_NMI_MASK;
     } else {
@@ -347,6 +359,8 @@ void helper_rsm(CPUX86State *env)
     }
     env->hflags2 &= ~HF2_SMM_INSIDE_NMI_MASK;
     env->hflags &= ~HF_SMM_MASK;
+    /* Likewise, no TLB entry filled in SMM may survive RSM. */
+    tlb_flush(CPU(cpu));
 
     qemu_log_mask(CPU_LOG_INT, "SMM: after RSM\n");
     log_cpu_state_mask(CPU_LOG_INT, CPU(cpu), CPU_DUMP_CCOP);

@@ -41,6 +41,7 @@ source tpm/Kconfig
 source uefi/Kconfig
 source ufs/Kconfig
 source usb/Kconfig
+source usb4/Kconfig
 source virtio/Kconfig
 source vfio/Kconfig
 source vfio-user/Kconfig

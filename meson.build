@@ -3656,6 +3656,7 @@ if have_system
     'hw/uefi',
     'hw/ufs',
     'hw/usb',
+    'hw/usb4',
     'hw/vfio',
     'hw/vfio-user',
     'hw/virtio',

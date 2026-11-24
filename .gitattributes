@@ -7,3 +7,9 @@
 Cargo.lock      diff=toml merge=binary
 
 *.patch         -text -whitespace
+
+# usb4-emu: keep the USB4 model and its tests LF on Windows checkouts
+hw/usb4/**              text eol=lf
+include/hw/usb4/**      text eol=lf
+tests/qtest/usb4-*      text eol=lf
+tests/usb4/**           text eol=lf

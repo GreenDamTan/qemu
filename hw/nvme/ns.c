@@ -861,12 +861,23 @@ static void nvme_ns_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    /*
+     * usb4-emu x-nn: the controller accepts NSIDs up to NN only, so a
+     * namespace above it could never be used (or listed as active).
+     * Checked before nvme_ns_setup() allocates anything.
+     */
+    if (nsid > nvme_nn(n)) {
+        error_setg(errp, "namespace id '%d' is above the controller's "
+                   "Number of Namespaces (x-nn=%u)", nsid, nvme_nn(n));
+        return;
+    }
+
     if (nvme_ns_setup(ns, errp)) {
         return;
     }
 
     if (!nsid) {
-        for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+        for (i = 1; i <= nvme_nn(n); i++) {
             if (nvme_subsys_ns(subsys, i)) {
                 continue;
             }
@@ -877,10 +888,12 @@ static void nvme_ns_realize(DeviceState *dev, Error **errp)
 
         if (!nsid) {
             error_setg(errp, "no free namespace id");
+            nvme_ns_cleanup(ns);    /* usb4-emu: undo nvme_ns_setup() */
             return;
         }
     } else if (nvme_subsys_ns(subsys, nsid)) {
         error_setg(errp, "namespace id '%d' already allocated", nsid);
+        nvme_ns_cleanup(ns);        /* usb4-emu: undo nvme_ns_setup() */
         return;
     }
 
