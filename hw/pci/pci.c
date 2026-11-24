@@ -1899,8 +1899,9 @@ static void pci_irq_handler(void *opaque, int irq_num, int level)
 
     pci_set_irq_state(pci_dev, irq_num, level);
     pci_update_irq_status(pci_dev);
-    if (pci_intx_blocked(pci_dev))
+    if (pci_intx_blocked(pci_dev)) {
         return;
+    }
     pci_change_irq_level(pci_dev, irq_num, change);
 }
 

@@ -1,13 +1,12 @@
 /*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
  * Generic PCI Express Root Port emulation
  *
  * Copyright (C) 2017 Red Hat Inc
  *
  * Authors:
  *   Marcel Apfelbaum <marcel@redhat.com>
- *
- * This work is licensed under the terms of the GNU GPL, version 2 or later.
- * See the COPYING file in the top-level directory.
  */
 
 #ifndef HW_PCI_BRIDGE_GEN_PCIE_ROOT_PORT_H
