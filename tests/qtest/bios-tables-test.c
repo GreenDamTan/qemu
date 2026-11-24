@@ -2695,6 +2695,41 @@ static void test_acpi_loongarch64_virt_oem_fields(void)
     g_free(args);
 }
 
+static void test_nvme_metadata_boot(void)
+{
+    g_autofree char *disk = g_build_filename(g_get_tmp_dir(),
+                                            "nvme-boot-XXXXXX", NULL);
+    QTestState *qts;
+    int64_t deadline;
+    uint16_t signature;
+
+    g_assert_cmpint(boot_sector_init(disk), ==, 0);
+    qts = qtest_initf("-machine q35 -accel tcg -accel kvm "
+                     "-drive if=none,id=boot,file=%s,format=raw "
+                     "-device ide-hd,drive=boot,bootindex=2 "
+                     "-blockdev driver=null-co,node-name=meta,size=67108864,"
+                     "read-zeroes=on "
+                     "-device nvme,id=nvme,serial=metadata "
+                     "-device nvme-ns,drive=meta,bus=nvme,ms=65535,bootindex=1",
+                     disk);
+
+    deadline = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+    do {
+        /* The boot-sector helper writes 0xdead at 0x7c10. */
+        signature = qtest_readw(qts, 0x7c10);
+        if (signature == 0xdead) {
+            break;
+        }
+        g_usleep(10000);
+    } while (g_get_monotonic_time() < deadline);
+
+    g_assert_cmphex(signature, ==, 0xdead);
+    /* A metadata DMA to address zero must not erase conventional RAM size. */
+    g_assert_cmpuint(qtest_readw(qts, 0x413), >, 0);
+    qtest_quit(qts);
+    boot_sector_cleanup(disk);
+}
+
 int main(int argc, char *argv[])
 {
     const char *arch = qtest_get_arch();
@@ -2897,6 +2932,10 @@ int main(int argc, char *argv[])
                            test_acpi_loongarch64_virt_oem_fields);
         }
     }
+    if (qtest_has_machine("q35") && qtest_has_device("nvme-ns")) {
+        qtest_add_func("boot/nvme-metadata", test_nvme_metadata_boot);
+    }
+
     ret = g_test_run();
     boot_sector_cleanup(disk);
     return ret;

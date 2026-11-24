@@ -1,0 +1,39 @@
+Description: keep unsupported NVMe metadata out of SeaBIOS disk I/O
+ SeaBIOS issues NVMe reads with a null metadata pointer. A namespace carrying
+ metadata can therefore DMA into low memory while its partition table is
+ probed, corrupting the interrupt vectors and BIOS data used to boot other
+ devices. Skip metadata namespaces in firmware, leaving access to guest
+ drivers with the required metadata support. Add a TCG boot regression with
+ an unsupported namespace ahead of a conventional boot disk.
+Forwarded: no
+
+--- a/src/hw/nvme.c
++++ b/src/hw/nvme.c
+@@ -260,6 +260,18 @@ nvme_probe_ns(struct nvme_ctrl *ctrl, u3
+         goto free_buffer;
+     }
+ 
++    struct nvme_lba_format *fmt = &id->lbaf[current_lba_format];
++    if (fmt->ms) {
++        /*
++         * INT 13h has no metadata buffer. Passing a null MPTR would DMA
++         * metadata into the interrupt vectors and BIOS data area, even
++         * when booting from another device. Leave this namespace to the OS.
++         */
++        dprintf(1, "NVMe NS %u: unsupported %u-byte metadata\n",
++                ns_id, fmt->ms);
++        goto free_buffer;
++    }
++
+     if (!nvme_dma_buffer) {
+         nvme_dma_buffer = zalloc_page_aligned(&ZoneHigh, NVME_PAGE_SIZE);
+         if (!nvme_dma_buffer) {
+@@ -278,8 +290,6 @@ nvme_probe_ns(struct nvme_ctrl *ctrl, u3
+     ns->ns_id = ns_id;
+     ns->lba_count = id->nsze;
+ 
+-    struct nvme_lba_format *fmt = &id->lbaf[current_lba_format];
+-
+     ns->block_size    = 1U << fmt->lbads;
+     ns->metadata_size = fmt->ms;
+ 

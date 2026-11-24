@@ -13,3 +13,5 @@ hw/usb4/**              text eol=lf
 include/hw/usb4/**      text eol=lf
 tests/qtest/usb4-*      text eol=lf
 tests/usb4/**           text eol=lf
+
+roms/seabios-patches/*.patch whitespace=-blank-at-eol,-blank-at-eof

@@ -12,6 +12,7 @@
 
 #include "qemu/osdep.h"
 #include "libqos/fw_cfg.h"
+#include "libqos/pci.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
 #include "standard-headers/linux/qemu_fw_cfg.h"
@@ -58,6 +59,129 @@ static void test_boot_orders(const char *machine,
                           tests[i].expected_boot,
                           tests[i].expected_reboot);
     }
+}
+
+typedef struct {
+    const char *name;
+    const char *args;
+    const char *expected;
+} NvmeBootPathTest;
+
+#define NVME_BOOT_CTRL "/pci@i0cf8/pci1b36,0010@4"
+#define NVME_BOOT_ARGS "-device nvme-subsys,id=ss " \
+    "-device nvme,id=ctrl,subsys=ss,serial=boot,addr=04,use-intel-id=off "
+
+static void assert_nvme_boot_path(QTestState *qts, const char *expected)
+{
+    g_autoptr(QFWCFG) fw_cfg = io_fw_cfg_init(qts, 0x510);
+    g_autofree char *expected_path = g_strdup(expected);
+    char order[1024] = { 0 };
+    size_t size = qfw_cfg_get_file(fw_cfg, "bootorder", order, sizeof(order));
+
+    g_assert_cmpuint(size, <=, sizeof(order));
+    g_strchomp(order);
+    g_strchomp(expected_path);
+    g_assert_cmpstr(order, ==, expected_path);
+}
+
+static void test_nvme_boot_path(const void *opaque)
+{
+    const NvmeBootPathTest *test = opaque;
+    QTestState *qts = qtest_initf(
+        "-M q35 -nodefaults -blockdev driver=null-co,node-name=disk,size=16777216 %s",
+        test->args);
+
+    assert_nvme_boot_path(qts, test->expected);
+    qtest_system_reset(qts);
+    assert_nvme_boot_path(qts, test->expected);
+    qtest_quit(qts);
+}
+
+static const NvmeBootPathTest nvme_boot_path_tests[] = {
+    { "legacy",
+      "-device nvme,drive=disk,serial=boot,addr=04,use-intel-id=off,bootindex=1",
+      NVME_BOOT_CTRL "/namespace@1,0\n" },
+    { "controller-index",
+      "-device nvme-subsys,id=ss "
+      "-device nvme,id=ctrl,subsys=ss,serial=boot,addr=04,"
+      "use-intel-id=off,bootindex=1 "
+      "-device nvme-ns,id=ns,bus=ctrl,drive=disk,nsid=1",
+      NVME_BOOT_CTRL "/namespace@1,0\n" },
+    { "shared", NVME_BOOT_ARGS
+      "-device nvme-ns,id=ns,bus=ctrl,drive=disk,nsid=10,bootindex=1",
+      NVME_BOOT_CTRL "/namespace@a,0\n" },
+    { "private", NVME_BOOT_ARGS
+      "-device nvme-ns,id=ns,bus=ctrl,drive=disk,nsid=256,shared=off,bootindex=1",
+      NVME_BOOT_CTRL "/namespace@100,0\n" },
+    { "automatic-nsid", NVME_BOOT_ARGS
+      "-device nvme-ns,id=ns,bus=ctrl,drive=disk,bootindex=1",
+      NVME_BOOT_CTRL "/namespace@1,0\n" },
+    { "multipath", NVME_BOOT_ARGS
+      "-device nvme,id=path1,subsys=ss,serial=boot,addr=05,use-intel-id=off "
+      "-device nvme-ns,id=ns,bus=path1,drive=disk,nsid=10,bootindex=1",
+      "/pci@i0cf8/pci1b36,0010@5/namespace@a,0\n" },
+    { "detached", NVME_BOOT_ARGS
+      "-device nvme-ns,id=ns,bus=ctrl,drive=disk,nsid=10,detached=on,bootindex=1",
+      "" },
+    { "multiple-namespaces", NVME_BOOT_ARGS
+      "-blockdev driver=null-co,node-name=disk2,size=16777216 "
+      "-device nvme-ns,id=ns1,bus=ctrl,drive=disk,nsid=2,bootindex=2 "
+      "-device nvme-ns,id=ns2,bus=ctrl,drive=disk2,nsid=10,bootindex=1",
+      NVME_BOOT_CTRL "/namespace@a,0\n"
+      NVME_BOOT_CTRL "/namespace@2,0\n" },
+};
+
+static void test_nvme_boot_path_updates(void)
+{
+    QTestState *qts = qtest_init(
+        "-M q35 -nodefaults " NVME_BOOT_ARGS
+        "-blockdev driver=null-co,node-name=disk,size=16777216 "
+        "-device nvme-ns,id=ns,bus=ctrl,drive=disk,nsid=10,bootindex=1");
+
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'qom-set', 'arguments': { 'path': '/machine/peripheral/ns',"
+        " 'property': 'bootindex', 'value': 3 } }");
+    qtest_system_reset(qts);
+    assert_nvme_boot_path(qts, NVME_BOOT_CTRL "/namespace@a,0\n");
+
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'qom-set', 'arguments': { 'path': '/machine/peripheral/ns',"
+        " 'property': 'bootindex', 'value': -1 } }");
+    qtest_system_reset(qts);
+    assert_nvme_boot_path(qts, "");
+
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'qom-set', 'arguments': { 'path': '/machine/peripheral/ns',"
+        " 'property': 'bootindex', 'value': 1 } }");
+    qtest_system_reset(qts);
+    assert_nvme_boot_path(qts, NVME_BOOT_CTRL "/namespace@a,0\n");
+
+    /* QEMU 11.0 has no namespace hotplug; exercise its unrealize hook. */
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'qom-set', 'arguments': { 'path': '/machine/peripheral/ns',"
+        " 'property': 'realized', 'value': false } }");
+    qtest_system_reset(qts);
+    assert_nvme_boot_path(qts, "");
+
+    qtest_quit(qts);
+}
+
+static void test_nvme_boot_path_controller_removal(void)
+{
+    QTestState *qts = qtest_init(
+        "-M pc -nodefaults " NVME_BOOT_ARGS
+        "-device nvme,id=path1,subsys=ss,serial=boot,addr=05,use-intel-id=off "
+        "-blockdev driver=null-co,node-name=disk,size=16777216 "
+        "-device nvme-ns,id=ns,bus=ctrl,drive=disk,nsid=10,bootindex=1");
+
+    qpci_unplug_acpi_device_test(qts, "ctrl", 4);
+    qtest_system_reset(qts);
+    assert_nvme_boot_path(qts, "/pci@i0cf8/pci1b36,0010@5/namespace@a,0\n");
+
+    qpci_unplug_acpi_device_test(qts, "path1", 5);
+    qtest_system_reset(qts);
+    assert_nvme_boot_path(qts, "");
+    qtest_quit(qts);
 }
 
 static uint8_t read_mc146818(QTestState *qts, uint16_t port, uint8_t reg)
@@ -162,6 +286,18 @@ int main(int argc, char *argv[])
 
     if (strcmp(arch, "i386") == 0 || strcmp(arch, "x86_64") == 0) {
         qtest_add_func("boot-order/pc", test_pc_boot_order);
+        if (qtest_has_machine("q35") && qtest_has_device("nvme")) {
+            for (size_t i = 0; i < G_N_ELEMENTS(nvme_boot_path_tests); i++) {
+                const NvmeBootPathTest *test = &nvme_boot_path_tests[i];
+                g_autofree char *name = g_strdup_printf("boot-order/nvme/%s",
+                                                       test->name);
+                qtest_add_data_func(name, test, test_nvme_boot_path);
+            }
+            qtest_add_func("boot-order/nvme/updates",
+                           test_nvme_boot_path_updates);
+            qtest_add_func("boot-order/nvme/controller-removal",
+                           test_nvme_boot_path_controller_removal);
+        }
     } else if (strcmp(arch, "ppc") == 0 || strcmp(arch, "ppc64") == 0) {
         qtest_add_func("boot-order/pmac_oldworld",
                        test_pmac_oldworld_boot_order);

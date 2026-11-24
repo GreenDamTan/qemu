@@ -1029,6 +1029,138 @@ static void nvmetest_intx_reset_test(void *obj, void *data,
     qpci_iounmap(ctrl->pdev, ctrl->bar);
 }
 
+static void nvme_pi_setup_ctrl(nvme_ctrl *ctrl)
+{
+    uint64_t cap;
+
+    /* disable controller */
+    qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, 0);
+    nvme_wait_ready(ctrl, 0);
+
+    cap = qpci_io_readq(ctrl->pdev, ctrl->bar, NVME_REG_CAP);
+    ctrl->db_stride = 4 << NVME_CAP_DSTRD(cap);
+
+    nvme_init_cq(ctrl, &ctrl->admin_cq, 1, 2 /* CQEs num */);
+    nvme_init_sq(ctrl, &ctrl->admin_sq, 0, 4 /* SQEs num */, &ctrl->admin_cq);
+
+    qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_AQA,
+        ((ctrl->admin_cq.common.size - 1) << AQA_ACQS_SHIFT) |
+        ((ctrl->admin_sq.common.size - 1) << AQA_ASQS_SHIFT)
+    );
+
+    qpci_io_writeq(ctrl->pdev, ctrl->bar,
+                   NVME_REG_ASQ, (uint64_t)ctrl->admin_sq.phys_sqe);
+    qpci_io_writeq(ctrl->pdev, ctrl->bar,
+                   NVME_REG_ACQ, (uint64_t)ctrl->admin_cq.phys_cqe);
+
+    /* enable controller */
+    {
+        uint32_t cc = 0;
+        NVME_SET_CC_EN(cc, 1);
+        qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, cc);
+    }
+
+    nvme_wait_ready(ctrl, 1);
+}
+
+static void nvme_pi_image_destroy(void *opaque)
+{
+    g_unlink(opaque);
+    g_free(opaque);
+    qos_invalidate_command_line();
+}
+
+static void *nvme_pi_test_setup(GString *cmd_line, void *arg)
+{
+    char *path;
+    int fd = g_file_open_tmp("nvme-pi-XXXXXX", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, 8 * MiB), ==, 0);
+    close(fd);
+    g_test_queue_destroy(nvme_pi_image_destroy, path);
+
+    g_string_append_printf(cmd_line,
+        " -drive if=none,id=pi-drive,file=%s,format=raw,discard=%s"
+        " -device nvme-ns,drive=pi-drive,bus=pi-ctrl,nsid=2,ms=8,pi=1",
+        path, arg ? "unmap" : "ignore");
+    return NULL;
+}
+
+static void nvmetest_pi_discard(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QNvme *nvme = obj;
+    nvme_ctrl ctrl = { .alloc = alloc, .pdev = &nvme->dev };
+    nvme_cq cq;
+    nvme_sq sq;
+    NvmeCqe cqe;
+    /* Cross the 64 KiB metadata chunk boundary with a partial final chunk. */
+    NvmeDsmRange range = { .nlb = cpu_to_le32(8201),
+                           .slba = cpu_to_le64(128) };
+    uint64_t buffer = guest_alloc(alloc, 4096);
+    uint64_t command;
+    QTestState *qts = ctrl.pdev->bus->qts;
+
+    qpci_device_enable(ctrl.pdev);
+    ctrl.bar = qpci_iomap(ctrl.pdev, 0, NULL);
+    nvme_pi_setup_ctrl(&ctrl);
+    qpci_io_writel(ctrl.pdev, ctrl.bar, NVME_REG_CC, 0x00460001);
+    nvme_init_cq(&ctrl, &cq, 3, 16);
+    nvme_init_sq(&ctrl, &sq, 2, 16, &cq);
+
+    command = nvme_get_next_sqe(&ctrl.admin_sq, NVME_ADM_CMD_CREATE_CQ,
+                                1, cq.phys_cqe);
+    qtest_writel(qts, command + 40, (15 << 16) | 1);
+    qtest_writel(qts, command + 44, 1);
+    nvme_commit_sqe(&ctrl.admin_sq);
+    cqe = nvme_wait(&ctrl.admin_sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+
+    command = nvme_get_next_sqe(&ctrl.admin_sq, NVME_ADM_CMD_CREATE_SQ,
+                                2, sq.phys_sqe);
+    qtest_writel(qts, command + 40, (15 << 16) | 1);
+    qtest_writel(qts, command + 44, (1 << 16) | 1);
+    nvme_commit_sqe(&ctrl.admin_sq);
+    cqe = nvme_wait(&ctrl.admin_sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+
+    qtest_memwrite(qts, buffer, &range, sizeof(range));
+    command = nvme_get_next_sqe(&sq, NVME_CMD_DSM, 3, buffer);
+    qtest_writel(qts, command + 4, 2);
+    qtest_writel(qts, command + 44, NVME_DSMGMT_AD);
+    nvme_commit_sqe(&sq);
+    cqe = nvme_wait(&sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+
+    /* Allocate the host extent containing the adjacent, unwritten LBA. */
+    qtest_memset(qts, buffer, 0x5a, 512);
+    command = nvme_get_next_sqe(&sq, NVME_CMD_WRITE, 4, buffer);
+    qtest_writel(qts, command + 4, 2);
+    qtest_writeq(qts, command + 40, 128);
+    qtest_writel(qts, command + 48, NVME_RW_PRINFO_PRACT << 16);
+    qtest_writel(qts, command + 56, 128);
+    nvme_commit_sqe(&sq);
+    cqe = nvme_wait(&sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+
+    command = nvme_get_next_sqe(&sq, NVME_CMD_READ, 5, buffer);
+    qtest_writel(qts, command + 4, 2);
+    qtest_writeq(qts, command + 40, 129);
+    qtest_writel(qts, command + 48,
+        (NVME_RW_PRINFO_PRACT | NVME_RW_PRINFO_PRCHK_REF) << 16);
+    qtest_writel(qts, command + 56, 129);
+    nvme_commit_sqe(&sq);
+    cqe = nvme_wait(&sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+
+    qpci_iounmap(ctrl.pdev, ctrl.bar);
+    guest_free(alloc, buffer);
+    guest_free(alloc, sq.phys_sqe);
+    guest_free(alloc, cq.phys_cqe);
+    guest_free(alloc, ctrl.admin_sq.phys_sqe);
+    guest_free(alloc, ctrl.admin_cq.phys_cqe);
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -1055,6 +1187,18 @@ static void nvme_register_nodes(void)
     });
 
     qos_add_test("reg-read", "nvme", nvmetest_reg_read_test, NULL);
+
+    qos_add_test("pi-discard-unmap", "nvme", nvmetest_pi_discard,
+        &(QOSGraphTestOptions) {
+            .before = nvme_pi_test_setup,
+            .arg = GINT_TO_POINTER(1),
+            .edge.extra_device_opts = "id=pi-ctrl",
+        });
+    qos_add_test("pi-discard-ignore", "nvme", nvmetest_pi_discard,
+        &(QOSGraphTestOptions) {
+            .before = nvme_pi_test_setup,
+            .edge.extra_device_opts = "id=pi-ctrl",
+        });
 
     qos_add_test("migrate", "nvme", test_migrate, NULL);
 
