@@ -7,3 +7,5 @@
 Cargo.lock      diff=toml merge=binary
 
 *.patch         -text -whitespace
+
+roms/seabios-patches/*.patch whitespace=-blank-at-eol,-blank-at-eof

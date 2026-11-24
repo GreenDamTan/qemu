@@ -92,19 +92,33 @@ seavgabios-isavga: build-seabios-config-vga-isavga
 seavgabios-%: build-seabios-config-vga-%
 	cp seabios/builds/vga-$*/vgabios.bin ../pc-bios/vgabios-$*.bin
 
+SEABIOS_SRC ?= seabios
+
 build-seabios-config-%: config.%
-	mkdir -p seabios/builds/$*
-	cp $< seabios/builds/$*/.config
-	$(MAKE) -C seabios \
+	mkdir -p $(SEABIOS_SRC)/builds/$*
+	cp $< $(SEABIOS_SRC)/builds/$*/.config
+	$(MAKE) -C $(SEABIOS_SRC) \
 		EXTRAVERSION=$(FIRMWARE_EXTRAVERSION) \
 		CROSS_PREFIX=$(x86_64_cross_prefix) \
-		KCONFIG_CONFIG=$(CURDIR)/seabios/builds/$*/.config \
-		OUT=$(CURDIR)/seabios/builds/$*/ oldnoconfig
-	$(MAKE) -C seabios \
+		KCONFIG_CONFIG=$(abspath $(SEABIOS_SRC))/builds/$*/.config \
+		OUT=$(abspath $(SEABIOS_SRC))/builds/$*/ oldnoconfig
+	$(MAKE) -C $(SEABIOS_SRC) \
 		EXTRAVERSION=$(FIRMWARE_EXTRAVERSION) \
 		CROSS_PREFIX=$(x86_64_cross_prefix) \
-		KCONFIG_CONFIG=$(CURDIR)/seabios/builds/$*/.config \
-		OUT=$(CURDIR)/seabios/builds/$*/ all
+		KCONFIG_CONFIG=$(abspath $(SEABIOS_SRC))/builds/$*/.config \
+		OUT=$(abspath $(SEABIOS_SRC))/builds/$*/ all
+
+
+.PHONY: build-custom-seabios-256k
+build-custom-seabios-256k:
+	+set -eu; scratch=$$(mktemp -d); \
+	trap 'rm -rf -- "$$scratch"' EXIT; \
+	cp -a seabios "$$scratch/"; \
+	for patch in seabios-patches/*.patch; do \
+	    patch --batch --forward --fuzz=0 -d "$$scratch/seabios" -p1 < "$$patch"; \
+	done; \
+	$(MAKE) SEABIOS_SRC="$$scratch/seabios" build-seabios-config-seabios-256k; \
+	cp "$$scratch/seabios/builds/seabios-256k/bios.bin" ../pc-bios/bios-256k.bin
 
 
 .PHONY: skiboot qboot
