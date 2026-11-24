@@ -147,6 +147,7 @@ struct SDState {
     uint32_t ocr;
     uint8_t scr[8];
     uint8_t cid[16];
+    char *cid_config;
     uint8_t csd[16];
     uint16_t rca;
     uint32_t card_status;
@@ -480,6 +481,15 @@ static void sd_set_cid(SDState *sd)
 
 static void emmc_set_cid(SDState *sd)
 {
+    if (sd->cid_config) {
+        /* Validated before realize; restore the configured CID on reset. */
+        for (unsigned i = 0; i < sizeof(sd->cid); i++) {
+            sd->cid[i] = (g_ascii_xdigit_value(sd->cid_config[2 * i]) << 4) |
+                         g_ascii_xdigit_value(sd->cid_config[2 * i + 1]);
+        }
+        return;
+    }
+
     sd->cid[0] = MID;       /* Fake card manufacturer ID (MID) */
     sd->cid[1] = 0b01;      /* CBX: soldered BGA */
     sd->cid[2] = OID[0];    /* OEM/Application ID (OID) */
@@ -3213,6 +3223,21 @@ static void emmc_realize(DeviceState *dev, Error **errp)
 {
     SDState *sd = SDMMC_COMMON(dev);
 
+    if (sd->cid_config) {
+        if (strlen(sd->cid_config) != 2 * sizeof(sd->cid)) {
+            error_setg(errp,
+                       "eMMC cid must contain exactly 32 hexadecimal characters");
+            return;
+        }
+        for (unsigned i = 0; i < 2 * sizeof(sd->cid); i++) {
+            if (!g_ascii_isxdigit(sd->cid_config[i])) {
+                error_setg(errp,
+                           "eMMC cid must contain exactly 32 hexadecimal characters");
+                return;
+            }
+        }
+    }
+
     sd->spec_version = SD_PHY_SPECv3_01_VERS; /* Actually v4.5 */
 
     sd_realize(dev, errp);
@@ -3228,6 +3253,7 @@ static const Property sd_properties[] = {
 };
 
 static const Property emmc_properties[] = {
+    DEFINE_PROP_STRING("cid", SDState, cid_config),
     DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
