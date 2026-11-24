@@ -304,6 +304,18 @@ void build_srat_generic_affinity_structures(GArray *table_data)
 
 Aml *build_pci_host_bridge_osc_method(bool enable_native_pcie_hotplug)
 {
+    /*
+     * Always allow native PME, AER (no dependencies)
+     * Allow SHPC (PCI bridges can have SHPC controller)
+     * Disable PCIe Native Hot-plug if ACPI PCI Hot-plug is enabled.
+     */
+    return build_pci_host_bridge_osc_method_mask(
+        0x1E | (enable_native_pcie_hotplug ? 0x1 : 0x0));
+}
+
+/* As above with an explicit mask of the control bits granted (DWORD 3). */
+Aml *build_pci_host_bridge_osc_method_mask(uint32_t grant)
+{
     Aml *if_ctx;
     Aml *if_ctx2;
     Aml *else_ctx;
@@ -321,13 +333,7 @@ Aml *build_pci_host_bridge_osc_method(bool enable_native_pcie_hotplug)
 
     aml_append(if_ctx, aml_store(aml_name("CDW3"), a_ctrl));
 
-    /*
-     * Always allow native PME, AER (no dependencies)
-     * Allow SHPC (PCI bridges can have SHPC controller)
-     * Disable PCIe Native Hot-plug if ACPI PCI Hot-plug is enabled.
-     */
-    aml_append(if_ctx, aml_and(a_ctrl,
-        aml_int(0x1E | (enable_native_pcie_hotplug ? 0x1 : 0x0)), a_ctrl));
+    aml_append(if_ctx, aml_and(a_ctrl, aml_int(grant), a_ctrl));
 
     if_ctx2 = aml_if(aml_lnot(aml_equal(aml_arg(1), aml_int(1))));
     /* Unknown revision */

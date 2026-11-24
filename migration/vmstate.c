@@ -109,6 +109,11 @@ static int vmstate_size(void *opaque, const VMStateField *field)
 {
     int size = field->size;
 
+    if (field->flags & VMS_ARRAY_OF_POINTER_AUTO_ALLOC) {
+        /* field->size holds the allocation size of the pointed-to object. */
+        return sizeof(void *);
+    }
+
     if (field->flags & VMS_VBUFFER) {
         size = *(int32_t *)(opaque + field->size_offset);
         if (field->flags & VMS_MULTIPLY) {
@@ -187,6 +192,23 @@ int vmstate_load_state(QEMUFile *f, const VMStateDescription *vmsd,
             for (i = 0; i < n_elems; i++) {
                 void *curr_elem = first_elem + size * i;
                 const VMStateField *inner_field;
+
+                if (field->flags & VMS_ARRAY_OF_POINTER_AUTO_ALLOC) {
+                    void **elem = curr_elem;
+                    int marker = qemu_get_byte(f);
+
+                    if (*elem || (marker != VMS_NULLPTR_MARKER &&
+                                  marker != VMS_VALIDPTR_MARKER)) {
+                        error_setg(errp, "Invalid pointer array element %s/%s[%d]",
+                                   vmsd->name, field->name, i);
+                        qemu_file_set_error(f, -EINVAL);
+                        return -EINVAL;
+                    }
+                    if (marker == VMS_NULLPTR_MARKER) {
+                        continue;
+                    }
+                    *elem = g_malloc0(field->size);
+                }
 
                 if (field->flags & VMS_ARRAY_OF_POINTER) {
                     curr_elem = *(void **)curr_elem;
@@ -527,6 +549,11 @@ int vmstate_save_state_v(QEMUFile *f, const VMStateDescription *vmsd,
 
                 vmsd_desc_field_start(vmsd, vmdesc_loop, inner_field,
                                       i, max_elems);
+
+                if ((field->flags & VMS_ARRAY_OF_POINTER_AUTO_ALLOC) &&
+                    !is_null) {
+                    qemu_put_byte(f, VMS_VALIDPTR_MARKER);
+                }
 
                 if (inner_field->flags & VMS_STRUCT) {
                     ret = vmstate_save_state(f, inner_field->vmsd,

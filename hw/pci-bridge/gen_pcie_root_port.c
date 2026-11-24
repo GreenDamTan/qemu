@@ -15,13 +15,11 @@
 #include "qemu/module.h"
 #include "hw/pci/msix.h"
 #include "hw/pci/pcie_port.h"
+#include "hw/pci-bridge/gen_pcie_root_port.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
-
-#define TYPE_GEN_PCIE_ROOT_PORT                "pcie-root-port"
-OBJECT_DECLARE_SIMPLE_TYPE(GenPCIERootPort, GEN_PCIE_ROOT_PORT)
 
 #define GEN_PCIE_ROOT_PORT_AER_OFFSET           0x100
 #define GEN_PCIE_ROOT_PORT_ACS_OFFSET \
@@ -29,15 +27,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(GenPCIERootPort, GEN_PCIE_ROOT_PORT)
 
 #define GEN_PCIE_ROOT_PORT_MSIX_NR_VECTOR       1
 #define GEN_PCIE_ROOT_DEFAULT_IO_RANGE          4096
-
-struct GenPCIERootPort {
-    /*< private >*/
-    PCIESlot parent_obj;
-    /*< public >*/
-
-    /* additional resources to reserve */
-    PCIResReserve res_reserve;
-};
 
 static uint8_t gen_rp_aer_vector(const PCIDevice *d)
 {

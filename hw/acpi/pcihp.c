@@ -160,9 +160,37 @@ static PCIBus *acpi_pcihp_find_hotplug_bus(AcpiPciHpState *s, int bsel)
     return find.bus;
 }
 
+/*
+ * Every initialised hot-plug state, to find the one serving a slot owner
+ * (acpi_pcihp_slot_owner_notify()).
+ */
+static GSList *acpi_pcihp_states;
+
+/*
+ * @dev is a slot owner that wants its slot hot-pluggable and can have
+ * it: the hot-plug description covers function 0 only, so an owner at
+ * another function is handled as any other cold-plugged device
+ * everywhere (AML, RMV, eject), and keeps its static acpi-index _DSM.
+ */
+static bool acpi_pcihp_is_slot_owner(const PCIDevice *dev)
+{
+    AcpiPciHpSlotOwnerClass *oc;
+
+    if (!dev || PCI_FUNC(dev->devfn) != 0 ||
+        !object_dynamic_cast(OBJECT(dev), TYPE_ACPI_PCIHP_SLOT_OWNER)) {
+        return false;
+    }
+    oc = ACPI_PCIHP_SLOT_OWNER_GET_CLASS(dev);
+    return oc->hotpluggable && oc->hotpluggable((PCIDevice *)dev);
+}
+
 static bool acpi_pcihp_pc_no_hotplug(AcpiPciHpState *s, PCIDevice *dev)
 {
     DeviceClass *dc = DEVICE_GET_CLASS(dev);
+
+    if (acpi_pcihp_is_slot_owner(dev)) {
+        return false;
+    }
     /*
      * ACPI doesn't allow hotplug of bridge devices.  Don't allow
      * hot-unplug of bridge devices unless they were added by hotplug
@@ -196,7 +224,10 @@ static void acpi_pcihp_eject_slot(AcpiPciHpState *s, unsigned bsel, unsigned slo
         DeviceState *qdev = kid->child;
         PCIDevice *dev = PCI_DEVICE(qdev);
         if (PCI_SLOT(dev->devfn) == slot) {
-            if (!acpi_pcihp_pc_no_hotplug(s, dev)) {
+            if (acpi_pcihp_is_slot_owner(dev)) {
+                /* A slot owner stays realized; it handles the eject. */
+                ACPI_PCIHP_SLOT_OWNER_GET_CLASS(dev)->ejected(dev);
+            } else if (!acpi_pcihp_pc_no_hotplug(s, dev)) {
                 /*
                  * partially_hotplugged is used by virtio-net failover:
                  * failover has asked the guest OS to unplug the device
@@ -367,6 +398,57 @@ void acpi_pcihp_device_unplug_request_cb(HotplugHandler *hotplug_dev,
     acpi_send_event(DEVICE(hotplug_dev), ACPI_PCI_HOTPLUG_STATUS);
 }
 
+/* The hot-plug state serving the slot of @dev, or NULL. */
+static AcpiPciHpState *acpi_pcihp_state_of(PCIDevice *dev, int *bsel)
+{
+    PCIBus *root = pci_device_root_bus(dev);
+    GSList *l;
+
+    *bsel = acpi_pcihp_get_bsel(pci_get_bus(dev));
+    if (*bsel < 0) {
+        return NULL;
+    }
+    for (l = acpi_pcihp_states; l; l = l->next) {
+        AcpiPciHpState *s = l->data;
+
+        if (s->root == root) {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+bool acpi_pcihp_slot_owner_has_hotplug(PCIDevice *dev)
+{
+    int bsel;
+
+    return acpi_pcihp_is_slot_owner(dev) &&
+           acpi_pcihp_state_of(dev, &bsel);
+}
+
+bool acpi_pcihp_slot_owner_notify(PCIDevice *dev, uint32_t event,
+                                  Error **errp)
+{
+    int slot = PCI_SLOT(dev->devfn);
+    AcpiPciHpState *s;
+    int bsel;
+
+    if (!acpi_pcihp_slot_owner_has_hotplug(dev)) {
+        error_setg(errp, "%s: slot %d has no ACPI PCI hot-plug",
+                   DEVICE(dev)->id ? DEVICE(dev)->id : "device", slot);
+        return false;
+    }
+    s = acpi_pcihp_state_of(dev, &bsel);
+    trace_acpi_pci_slot_owner_notify(bsel, slot, event);
+    if (event == ACPI_PCIHP_NOTIFY_EJECT_REQUEST) {
+        s->acpi_pcihp_pci_status[bsel].down |= (1U << slot);
+    } else {
+        s->acpi_pcihp_pci_status[bsel].up |= (1U << slot);
+    }
+    acpi_send_event(DEVICE(s->owner), ACPI_PCI_HOTPLUG_STATUS);
+    return true;
+}
+
 bool acpi_pcihp_is_hotpluggable_bus(AcpiPciHpState *s, BusState *bus)
 {
     Object *o = OBJECT(bus->parent);
@@ -496,6 +578,8 @@ void acpi_pcihp_init(Object *owner, AcpiPciHpState *s,
 {
     s->io_len = ACPI_PCIHP_SIZE;
     s->io_base = io_base;
+    s->owner = owner;
+    acpi_pcihp_states = g_slist_prepend(acpi_pcihp_states, s);
 
     assert(s->root);
 
@@ -798,13 +882,27 @@ static Aml *aml_pci_static_endpoint_dsm(PCIDevice *pdev)
     return method;
 }
 
-static void build_append_pcihp_notify_entry(Aml *method, int slot)
+static void build_append_pcihp_notify_entry(Aml *method, int slot,
+                                            bool owner)
 {
-    Aml *if_ctx;
+    Aml *if_ctx, *if_dc, *else_ctx;
     int32_t devfn = PCI_DEVFN(slot, 0);
 
     if_ctx = aml_if(aml_and(aml_arg(0), aml_int(0x1U << slot), NULL));
-    aml_append(if_ctx, aml_notify(aml_name("S%.02X", devfn), aml_arg(1)));
+    if (owner) {
+        /* a slot owner's Device Check is a Bus Check (pcihp.h) */
+        if_dc = aml_if(aml_equal(aml_arg(1), aml_int(1)));
+        aml_append(if_dc, aml_notify(aml_name("S%.02X", devfn),
+                                     aml_int(ACPI_PCIHP_NOTIFY_BUS_CHECK)));
+        aml_append(if_ctx, if_dc);
+        else_ctx = aml_else();
+        aml_append(else_ctx, aml_notify(aml_name("S%.02X", devfn),
+                                        aml_arg(1)));
+        aml_append(if_ctx, else_ctx);
+    } else {
+        aml_append(if_ctx, aml_notify(aml_name("S%.02X", devfn),
+                                      aml_arg(1)));
+    }
     aml_append(method, if_ctx);
 }
 
@@ -829,7 +927,9 @@ static bool is_devfn_ignored_generic(const int devfn, const PCIBus *bus)
 static bool is_devfn_ignored_hotplug(const int devfn, const PCIBus *bus)
 {
     PCIDevice *pdev = bus->devices[devfn];
-    if (pdev) {
+    if (pdev && acpi_pcihp_is_slot_owner(pdev)) {
+        return false;   /* function 0 by definition */
+    } else if (pdev) {
         return is_devfn_ignored_generic(devfn, bus) ||
                !DEVICE_GET_CLASS(pdev)->hotpluggable ||
                /* Cold plugged bridges aren't themselves hot-pluggable */
@@ -889,7 +989,8 @@ void build_append_pcihp_slots(Aml *parent_scope, PCIBus *bus)
         );
         aml_append(dev, method);
 
-        build_append_pcihp_notify_entry(notify_method, slot);
+        build_append_pcihp_notify_entry(notify_method, slot,
+            acpi_pcihp_is_slot_owner(bus->devices[devfn]));
 
         /* device descriptor has been composed, add it into parent context */
         aml_append(parent_scope, dev);
@@ -916,10 +1017,16 @@ void build_append_pci_bus_devices(Aml *parent_scope, PCIBus *bus)
         aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
 
         call_dev_aml_func(DEVICE(bus->devices[devfn]), dev);
-        /* add _DSM if device has acpi-index set */
+        /*
+         * add _DSM if device has acpi-index set, unless the slot's
+         * hot-plug description already has one (a slot owner on a bus
+         * with ACPI hot-plug, build_append_pcihp_slots())
+         */
         if (pdev->acpi_index &&
             !object_property_get_bool(OBJECT(pdev), "hotpluggable",
-                                      &error_abort)) {
+                                      &error_abort) &&
+            !(acpi_pcihp_is_slot_owner(pdev) &&
+              object_property_find(OBJECT(bus), ACPI_PCIHP_PROP_BSEL))) {
             aml_append(dev, aml_pci_static_endpoint_dsm(pdev));
         }
 

@@ -3416,6 +3416,15 @@ bool load_snapshot(const char *name, const char *vmstate,
     }
 
     /*
+     * usb4-emu: qemu_loadvm_state() refuses a non-migratable device, but
+     * only after the disks were rolled back and the machine reset below.
+     * Check first, so a blocked load fails with VM and disks untouched.
+     */
+    if (qemu_savevm_state_blocked(errp)) {
+        return false;
+    }
+
+    /*
      * Flush the record/replay queue. Now the VM state is going
      * to change. Therefore we don't need to preserve its consistency
      */

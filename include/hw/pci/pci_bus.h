@@ -56,6 +56,9 @@ struct PCIBus {
     int *irq_count;
 
     Notifier machine_done;
+
+    /* See pci_bus_set_access_gated() */
+    bool access_gated;
 };
 
 static inline bool pci_bus_is_cxl(PCIBus *bus)

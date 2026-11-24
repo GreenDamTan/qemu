@@ -17,6 +17,7 @@ slow_qtests = {
   'boot-serial-test': 360,
   'qos-test': 120,
   'vmgenid-test': 610,
+  'x86-smm-tlb-test': 120,
 }
 
 qtests_generic = [
@@ -60,6 +61,9 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['fw_cfg-test'] : []) +                    \
   (config_all_devices.has_key('CONFIG_FW_CFG_DMA') ? ['vmcoreinfo-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['i440fx-test'] : []) +                    \
+  (config_all_devices.has_key('CONFIG_I440FX') and                                          \
+   config_all_devices.has_key('CONFIG_VGA_PCI') and                                         \
+   config_all_accel.has_key('CONFIG_TCG') ? ['x86-smm-tlb-test'] : []) +                    \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['ide-test'] : []) +                       \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['numa-test'] : []) +                      \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['test-x86-cpuid-compat'] : []) +          \
@@ -72,9 +76,22 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_WDT_IB700') ? ['wdt_ib700-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_PVPANIC_ISA') ? ['pvpanic-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_PVPANIC_PCI') ? ['pvpanic-pci-test'] : []) +          \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-host-test'] : []) +                   \
   (config_all_devices.has_key('CONFIG_HDA') ? ['intel-hda-test'] : []) +                    \
   (config_all_devices.has_key('CONFIG_I82801B11') ? ['i82801b11-test'] : []) +             \
   (config_all_devices.has_key('CONFIG_IOH3420') ? ['ioh3420-test'] : []) +                  \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-tunnel-test'] : []) +                 \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-icm-test'] : []) +                    \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-icm-tr-test'] : []) +                 \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-icm-icl-test'] : []) +                \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-harness-test'] : []) +                \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-fault-test'] : []) +                  \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-asm4242-test'] : []) +               \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-asm2464-test'] : []) +               \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-tb3dev-test'] : []) +                \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-root-hotplug-test'] : []) +          \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-usb3-test'] : []) +                  \
+  (config_all_devices.has_key('CONFIG_USB4') ? ['usb4-retrain-test'] : []) +               \
   (config_all_devices.has_key('CONFIG_LPC_ICH9') ? ['lpc-ich9-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_MC146818RTC') ? ['rtc-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \

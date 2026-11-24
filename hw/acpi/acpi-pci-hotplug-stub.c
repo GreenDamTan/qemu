@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "hw/acpi/pcihp.h"
 #include "migration/vmstate.h"
+#include "qapi/error.h"
 
 const VMStateDescription vmstate_acpi_pcihp_pci_status;
 
@@ -37,4 +38,16 @@ void acpi_pcihp_reset(AcpiPciHpState *s)
 bool acpi_pcihp_is_hotpluggable_bus(AcpiPciHpState *s, BusState *bus)
 {
     return true;
+}
+
+bool acpi_pcihp_slot_owner_notify(PCIDevice *dev, uint32_t event,
+                                  Error **errp)
+{
+    error_setg(errp, "ACPI PCI hot-plug is not available");
+    return false;
+}
+
+bool acpi_pcihp_slot_owner_has_hotplug(PCIDevice *dev)
+{
+    return false;
 }
