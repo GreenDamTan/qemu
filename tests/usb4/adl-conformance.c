@@ -887,11 +887,11 @@ static int cmp_miss(const void *a, const void *b)
 
 int main(int argc, char **argv)
 {
-    FILE *fp;
+    FILE *fp = argc >= 2 ? fopen(argv[1], "r") : NULL;
     unsigned top;
     double pct;
 
-    if (argc < 2 || !(fp = fopen(argv[1], "r"))) {
+    if (!fp) {
         fprintf(stderr, "usage: %s <replay file>\n", argv[0]);
         return 2;
     }

@@ -28,7 +28,8 @@ for source, dest in json.loads(out).items():
     try:
         os.symlink(source, bundle_dest)
     except BaseException as e:
-        if os.name == 'nt' and isinstance(e, OSError) and                 e.errno != errno.EEXIST:
+        if (os.name == 'nt' and isinstance(e, OSError)
+                and e.errno != errno.EEXIST):
             # No symlink privilege (Developer Mode off): copy what exists
             # now; generated files are copied by a rebuild.
             import shutil

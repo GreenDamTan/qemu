@@ -9187,21 +9187,24 @@ static bool nvme_check_params(NvmeCtrl *n, Error **errp)
         return false;
     }
     if (strlen(params->serial) > NVME_ID_CTRL_SN_MAX_LEN) {
-        error_setg(errp, "'serial' parameter '%s' can be at most '%d' characters",
+        error_setg(errp, "'serial' parameter '%s' can be at most "
+                   "'%d' characters",
                    params->serial, NVME_ID_CTRL_SN_MAX_LEN);
         return false;
     }
 
     if (params->model &&
         strlen(params->model) > NVME_ID_CTRL_MN_MAX_LEN) {
-        error_setg(errp, "'model' parameter '%s' can be at most '%d' characters",
+        error_setg(errp, "'model' parameter '%s' can be at most "
+                   "'%d' characters",
                    params->model, NVME_ID_CTRL_MN_MAX_LEN);
         return false;
     }
 
     if (params->firmware_version &&
         strlen(params->firmware_version) > NVME_ID_CTRL_FR_MAX_LEN) {
-        error_setg(errp, "'firmware-version' parameter '%s' can be at most '%d' characters",
+        error_setg(errp, "'firmware-version' parameter '%s' can be at most "
+                   "'%d' characters",
                    params->firmware_version, NVME_ID_CTRL_FR_MAX_LEN);
         return false;
     }
@@ -9702,7 +9705,8 @@ static void nvme_init_ctrl(NvmeCtrl *n, PCIDevice *pci_dev)
     strpadcpy((char *)id->mn, sizeof(id->mn),
               n->params.model ? n->params.model : "QEMU NVMe Ctrl", ' ');
     strpadcpy((char *)id->fr, sizeof(id->fr),
-              n->params.firmware_version ? n->params.firmware_version : QEMU_VERSION, ' ');
+              n->params.firmware_version ? n->params.firmware_version
+                                         : QEMU_VERSION, ' ');
     strpadcpy((char *)id->sn, sizeof(id->sn), n->params.serial, ' ');
 
     id->cntlid = cpu_to_le16(n->cntlid);
