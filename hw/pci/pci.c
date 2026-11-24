@@ -43,6 +43,7 @@
 #include "hw/core/loader.h"
 #include "qemu/error-report.h"
 #include "qemu/range.h"
+#include "qemu/bitmap.h"
 #include "trace.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/msix.h"
@@ -590,8 +591,17 @@ static void pci_do_device_reset(PCIDevice *dev)
  */
 void pci_device_reset(PCIDevice *dev)
 {
-    device_cold_reset(&dev->qdev);
+    /*
+     * usb4-emu: run the generic PCI reset between the hold and exit
+     * phases, as a bus reset does (pcibus_reset_hold() runs it in the
+     * bus's hold phase, before any device's exit phase). An exit phase
+     * then sees the final config, Command included; with
+     * device_cold_reset() first, it ran before Command was cleared and
+     * a bridge rebuilt its forwarding windows with decoding still on.
+     */
+    resettable_assert_reset(OBJECT(dev), RESET_TYPE_COLD);
     pci_do_device_reset(dev);
+    resettable_release_reset(OBJECT(dev), RESET_TYPE_COLD);
 }
 
 /*
@@ -1769,12 +1779,42 @@ int pci_irq_disabled(PCIDevice *d)
     return pci_get_word(d->config + PCI_COMMAND) & PCI_COMMAND_INTX_DISABLE;
 }
 
+/*
+ * True if @bus or any bus between it and the root has its access gate
+ * closed (pci_bus_set_access_gated()). A gate closed on a bridge's
+ * secondary bus thus also covers every subordinate bus below it, e.g.
+ * the buses of a PCIe switch hot-plugged behind that bridge.
+ */
+bool pci_bus_access_gated(PCIBus *bus)
+{
+    while (bus) {
+        if (bus->access_gated) {
+            return true;
+        }
+        if (!bus->parent_dev) {
+            break;
+        }
+        bus = pci_get_bus(bus->parent_dev);
+    }
+    return false;
+}
+
+/*
+ * INTx of @d is not forwarded upstream: either the device disabled it in
+ * its command register, or a bus on its path to the root has its access
+ * gate closed (pci_bus_set_access_gated()).
+ */
+static int pci_intx_blocked(PCIDevice *d)
+{
+    return pci_irq_disabled(d) || pci_bus_access_gated(pci_get_bus(d));
+}
+
 /* Called after interrupt disabled field update in config space,
  * assert/deassert interrupts if necessary.
  * Gets original interrupt disable bit value (before update). */
 static void pci_update_irq_disabled(PCIDevice *d, int was_irq_disabled)
 {
-    int i, disabled = pci_irq_disabled(d);
+    int i, disabled = pci_intx_blocked(d);
     if (disabled == was_irq_disabled)
         return;
     for (i = 0; i < PCI_NUM_PINS; ++i) {
@@ -1801,7 +1841,7 @@ uint32_t pci_default_read_config(PCIDevice *d,
 void pci_default_write_config(PCIDevice *d, uint32_t addr, uint32_t val_in, int l)
 {
     uint8_t new_pm_state, old_pm_state = pci_pm_state(d);
-    int i, was_irq_disabled = pci_irq_disabled(d);
+    int i, was_irq_disabled = pci_intx_blocked(d);
     uint32_t val = val_in;
 
     assert(addr + l <= pci_config_size(d));
@@ -1852,9 +1892,52 @@ static void pci_irq_handler(void *opaque, int irq_num, int level)
 
     pci_set_irq_state(pci_dev, irq_num, level);
     pci_update_irq_status(pci_dev);
-    if (pci_irq_disabled(pci_dev))
+    if (pci_intx_blocked(pci_dev))
         return;
     pci_change_irq_level(pci_dev, irq_num, change);
+}
+
+/*
+ * Withdraw (@opaque -1) or re-add (+1) the INTx contribution of every
+ * device on @bus whose INTx is currently not blocked.
+ */
+static void pci_bus_gate_dev(PCIBus *bus, PCIDevice *d, void *opaque)
+{
+    int sign = *(int *)opaque;
+    int i;
+
+    if (pci_intx_blocked(d)) {
+        return;
+    }
+    for (i = 0; i < PCI_NUM_PINS; ++i) {
+        pci_change_irq_level(d, i, sign * pci_irq_state(d, i));
+    }
+}
+
+static void pci_bus_gate_bus(PCIBus *bus, void *opaque)
+{
+    pci_for_each_device_under_bus(bus, pci_bus_gate_dev, opaque);
+}
+
+/*
+ * Close or open the access gate of a bus. While closed, configuration
+ * accesses from the host to devices on @bus and on every bus below it
+ * read as all-ones and writes are dropped, and INTx from those devices is
+ * deasserted upstream and not forwarded. Device state is not touched, so
+ * opening the gate restores the previous INTx levels.
+ */
+void pci_bus_set_access_gated(PCIBus *bus, bool gated)
+{
+    int sign = -1;
+
+    if (bus->access_gated == gated) {
+        return;
+    }
+    /* Withdraw what is forwarded now, flip, re-add what is forwarded. */
+    pci_for_each_bus(bus, pci_bus_gate_bus, &sign);
+    bus->access_gated = gated;
+    sign = 1;
+    pci_for_each_bus(bus, pci_bus_gate_bus, &sign);
 }
 
 qemu_irq pci_allocate_irq(PCIDevice *pci_dev)

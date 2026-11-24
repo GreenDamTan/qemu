@@ -599,3 +599,92 @@
 { 'event': 'VFU_CLIENT_HANGUP',
   'data': { 'vfu-id': 'str', 'vfu-qom-path': 'str',
             'dev-id': 'str', 'dev-qom-path': 'str' } }
+
+##
+# @USB4_TUNNEL_ENDPOINT:
+#
+# Emitted by a usb4-tunnel-port when the endpoint behind a USB4 PCIe
+# tunnel changes lifecycle stage.
+#
+# @qom-path: path to the usb4-tunnel-port in the QOM tree
+#
+# @generation: endpoint instance generation number (0 if none)
+#
+# @stage: one of "gated" (access gate closed), "cutoff" (endpoint
+#     quiesced; guest memory no longer changes on its behalf),
+#     "eject-requested", "removed", "settle-timeout", "inserted",
+#     "insert-failed" (gave up retrying the endpoint realize),
+#     "gate-open", for a link retrain "retrain-held" (endpoint reset
+#     and kept while its router's tunnel is down) and "retrained" (the
+#     same endpoint reachable again), and for the test harness
+#     "harness-gated", "harness-reads-fail" and "harness-reopened"
+#
+# Since: 11.2
+#
+# .. qmp-example::
+#
+#     <- { "event": "USB4_TUNNEL_ENDPOINT",
+#          "data": { "qom-path": "/machine/peripheral/tp0",
+#                    "generation": 1, "stage": "cutoff" },
+#          "timestamp": { "seconds": 1265044230, "microseconds": 450486 } }
+##
+{ 'event': 'USB4_TUNNEL_ENDPOINT',
+  'data': { 'qom-path': 'str', 'generation': 'uint64', 'stage': 'str' } }
+
+##
+# @USB4_HARNESS:
+#
+# Emitted by a USB4 tunnel bridge when a test harness fault rule fires
+# (usb4-emu docs/HARNESS.md).  Test-only.
+#
+# @qom-path: path to the tunnel bridge in the QOM tree
+#
+# @rule: index of the rule in the bridge's x-faults property
+#
+# @trigger: "fetch", "complete" or "stage"
+#
+# @token: NVMe command token (0 for a stage trigger)
+#
+# @actions: the actions taken, joined with "+"
+#
+# Since: 11.2
+#
+# .. qmp-example::
+#
+#     <- { "event": "USB4_HARNESS",
+#          "data": { "qom-path": "/machine/peripheral/tp0", "rule": 0,
+#                    "trigger": "fetch", "token": 12,
+#                    "actions": "surprise" },
+#          "timestamp": { "seconds": 1265044230, "microseconds": 450486 } }
+##
+{ 'event': 'USB4_HARNESS',
+  'data': { 'qom-path': 'str', 'rule': 'uint32', 'trigger': 'str',
+            'token': 'uint64', 'actions': 'str' } }
+
+##
+# @USB4_REPLY_FAULT:
+#
+# Emitted by a usb4-host when one of its x-reply-faults rules fires on
+# a frame queued for RX ring 0 (usb4-emu docs/FAULTS.md).  Test-only.
+#
+# @qom-path: path to the usb4-host in the QOM tree
+#
+# @rule: index of the rule in x-reply-faults
+#
+# @pdf: the frame's PDF (1 read, 2 write, 3 notification, 5 hot plug
+#     event, 10 ICM event, 12 ICM response, ...)
+#
+# @actions: the rule's actions, joined with "+"
+#
+# Since: 11.2
+#
+# .. qmp-example::
+#
+#     <- { "event": "USB4_REPLY_FAULT",
+#          "data": { "qom-path": "/machine/peripheral/u4", "rule": 0,
+#                    "pdf": 12, "actions": "drop" },
+#          "timestamp": { "seconds": 1265044230, "microseconds": 450486 } }
+##
+{ 'event': 'USB4_REPLY_FAULT',
+  'data': { 'qom-path': 'str', 'rule': 'uint32', 'pdf': 'uint8',
+            'actions': 'str' } }

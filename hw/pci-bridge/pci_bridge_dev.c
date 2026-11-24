@@ -32,26 +32,8 @@
 #include "hw/pci/pci_bus.h"
 #include "hw/core/hotplug.h"
 #include "qom/object.h"
+#include "hw/pci-bridge/pci_bridge_dev.h"
 
-#define TYPE_PCI_BRIDGE_DEV      "pci-bridge"
-#define TYPE_PCI_BRIDGE_SEAT_DEV "pci-bridge-seat"
-OBJECT_DECLARE_SIMPLE_TYPE(PCIBridgeDev, PCI_BRIDGE_DEV)
-
-struct PCIBridgeDev {
-    /*< private >*/
-    PCIBridge parent_obj;
-    /*< public >*/
-
-    MemoryRegion bar;
-    uint8_t chassis_nr;
-#define PCI_BRIDGE_DEV_F_SHPC_REQ 0
-    uint32_t flags;
-
-    OnOffAuto msi;
-
-    /* additional resources to reserve */
-    PCIResReserve res_reserve;
-};
 
 static void pci_bridge_dev_realize(PCIDevice *dev, Error **errp)
 {

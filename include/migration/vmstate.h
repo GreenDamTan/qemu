@@ -151,7 +151,14 @@ enum VMStateFlags {
     VMS_VSTRUCT           = 0x8000,
 
     /* Marker for end of list */
-    VMS_END = 0x10000
+    VMS_END = 0x10000,
+
+    /*
+     * A VMS_ARRAY_OF_POINTER with presence markers for every element.
+     * The caller must provide a zero-initialized array for loading.
+     * The migration core allocates the elements that are present.
+     */
+    VMS_ARRAY_OF_POINTER_AUTO_ALLOC = 0x20000,
 };
 
 typedef enum {
@@ -253,6 +260,7 @@ extern const VMStateInfo vmstate_info_fd;
 
 /** Put this in the stream when migrating a null pointer.*/
 #define VMS_NULLPTR_MARKER (0x30U) /* '0' */
+#define VMS_VALIDPTR_MARKER (0x31U) /* '1' */
 extern const VMStateInfo vmstate_info_nullptr;
 
 extern const VMStateInfo vmstate_info_cpudouble;
@@ -546,6 +554,32 @@ extern const VMStateInfo vmstate_info_qlist;
     .flags      = VMS_ARRAY|VMS_STRUCT|VMS_ARRAY_OF_POINTER,         \
     .offset     = vmstate_offset_array(_s, _f, _type*, _n),          \
 }
+
+#define VMSTATE_VARRAY_OF_POINTER_TO_STRUCT_ALLOC(                  \
+    _field, _state, _field_num, _version, _vmsd, _type,              \
+    _count_type, _count_flag) {                                     \
+    .name       = stringify(_field),                                \
+    .version_id = (_version),                                       \
+    .num_offset = vmstate_offset_value(_state, _field_num,           \
+                                      _count_type),                 \
+    .vmsd       = &(_vmsd),                                          \
+    .size       = sizeof(_type),                                     \
+    .flags      = VMS_POINTER | (_count_flag) | VMS_STRUCT |          \
+                  VMS_ARRAY_OF_POINTER | VMS_ARRAY_OF_POINTER_AUTO_ALLOC, \
+    .offset     = vmstate_offset_pointer(_state, _field, _type *),    \
+}
+
+#define VMSTATE_VARRAY_OF_POINTER_TO_STRUCT_UINT8_ALLOC(             \
+    _field, _state, _field_num, _version, _vmsd, _type)                \
+    VMSTATE_VARRAY_OF_POINTER_TO_STRUCT_ALLOC(                       \
+        _field, _state, _field_num, _version, _vmsd, _type,            \
+        uint8_t, VMS_VARRAY_UINT8)
+
+#define VMSTATE_VARRAY_OF_POINTER_TO_STRUCT_UINT32_ALLOC(            \
+    _field, _state, _field_num, _version, _vmsd, _type)                \
+    VMSTATE_VARRAY_OF_POINTER_TO_STRUCT_ALLOC(                       \
+        _field, _state, _field_num, _version, _vmsd, _type,            \
+        uint32_t, VMS_VARRAY_UINT32)
 
 #define VMSTATE_VARRAY_OF_POINTER_UINT32(_field, _state, _field_num, _version, _info, _type) { \
     .name       = (stringify(_field)),                                    \

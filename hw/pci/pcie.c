@@ -404,7 +404,9 @@ static void hotplug_event_update_event_status(PCIDevice *dev)
     uint16_t sltsta = pci_get_word(exp_cap + PCI_EXP_SLTSTA);
 
     dev->exp.hpev_notified = (sltctl & PCI_EXP_SLTCTL_HPIE) &&
-        (sltsta & sltctl & PCI_EXP_HP_EV_SUPPORTED);
+        ((sltsta & sltctl & PCI_EXP_HP_EV_SUPPORTED) ||
+         ((sltctl & PCI_EXP_SLTCTL_DLLSCE) &&
+          (sltsta & PCI_EXP_SLTSTA_DLLSC)));
 }
 
 static void hotplug_event_notify(PCIDevice *dev)
@@ -459,7 +461,7 @@ static void pcie_set_power_device(PCIBus *bus, PCIDevice *dev, void *opaque)
     pci_set_power(dev, *power);
 }
 
-static void pcie_cap_update_power(PCIDevice *hotplug_dev)
+void pcie_cap_update_power(PCIDevice *hotplug_dev)
 {
     uint8_t *exp_cap = hotplug_dev->config + hotplug_dev->exp.exp_cap;
     PCIBus *sec_bus = pci_bridge_get_sec_bus(PCI_BRIDGE(hotplug_dev));
@@ -558,6 +560,10 @@ void pcie_cap_slot_plug_cb(HotplugHandler *hotplug_dev, DeviceState *dev,
      * inform OS via event notification.
      */
     if (pci_get_function_0(pci_dev)) {
+        bool was_active = pci_get_word(exp_cap + PCI_EXP_LNKSTA) &
+                          PCI_EXP_LNKSTA_DLLLA;
+        bool dllsc = false;
+
         pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTSTA,
                                    PCI_EXP_SLTSTA_PDS);
         if (pci_dev->cap_present & QEMU_PCIE_LNKSTA_DLLLA ||
@@ -565,8 +571,26 @@ void pcie_cap_slot_plug_cb(HotplugHandler *hotplug_dev, DeviceState *dev,
             pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA,
                                        PCI_EXP_LNKSTA_DLLLA);
         }
+        /*
+         * The link came up: with Data Link Layer State Changed reporting
+         * enabled (pcie_cap_slot_enable_dllsc), signal it as well, before
+         * the notification, so a guest that only enabled DLLSC interrupts
+         * sees the insertion (PCIe Base Spec 4.0 section 7.5.3.11).
+         */
+        if (!was_active && (pci_get_word(exp_cap + PCI_EXP_LNKSTA) &
+                            PCI_EXP_LNKSTA_DLLLA) &&
+            (pci_get_word(hotplug_pdev->wmask + hotplug_pdev->exp.exp_cap +
+                          PCI_EXP_SLTCTL) & PCI_EXP_SLTCTL_DLLSCE)) {
+            pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTSTA,
+                                       PCI_EXP_SLTSTA_DLLSC);
+            dllsc = true;
+        }
         pcie_cap_slot_event(hotplug_pdev,
                             PCI_EXP_HP_EV_PDC | PCI_EXP_HP_EV_ABP);
+        if (dllsc) {
+            /* PDC and ABP may already have been pending: no event above */
+            hotplug_event_notify(hotplug_pdev);
+        }
         pcie_cap_update_power(hotplug_pdev);
     }
 }
@@ -589,13 +613,11 @@ static void pcie_unplug_device(PCIBus *bus, PCIDevice *dev, void *opaque)
     object_unparent(OBJECT(dev));
 }
 
-static void pcie_cap_slot_do_unplug(PCIDevice *dev)
+/* Slot Status after the devices below the slot went away. */
+static void pcie_cap_slot_mark_empty(PCIDevice *dev)
 {
-    PCIBus *sec_bus = pci_bridge_get_sec_bus(PCI_BRIDGE(dev));
     uint8_t *exp_cap = dev->config + dev->exp.exp_cap;
     uint32_t lnkcap = pci_get_long(exp_cap + PCI_EXP_LNKCAP);
-
-    pci_for_each_device_under_bus(sec_bus, pcie_unplug_device, NULL);
 
     pci_word_test_and_clear_mask(exp_cap + PCI_EXP_SLTSTA,
                                  PCI_EXP_SLTSTA_PDS);
@@ -606,6 +628,14 @@ static void pcie_cap_slot_do_unplug(PCIDevice *dev)
     }
     pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTSTA,
                                PCI_EXP_SLTSTA_PDC);
+}
+
+static void pcie_cap_slot_do_unplug(PCIDevice *dev)
+{
+    PCIBus *sec_bus = pci_bridge_get_sec_bus(PCI_BRIDGE(dev));
+
+    pci_for_each_device_under_bus(sec_bus, pcie_unplug_device, NULL);
+    pcie_cap_slot_mark_empty(dev);
 }
 
 void pcie_cap_slot_unplug_request_cb(HotplugHandler *hotplug_dev,
@@ -746,6 +776,9 @@ void pcie_cap_slot_reset(PCIDevice *dev)
     assert(port_type == PCI_EXP_TYPE_DOWNSTREAM ||
            port_type == PCI_EXP_TYPE_ROOT_PORT);
 
+    if (object_dynamic_cast(OBJECT(dev), TYPE_PCIE_SLOT)) {
+        PCIE_SLOT(dev)->cc_deferred = false;    /* reset cancels it */
+    }
     PCIE_DEV_PRINTF(dev, "reset\n");
 
     pci_word_test_and_clear_mask(exp_cap + PCI_EXP_SLTCTL,
@@ -755,7 +788,8 @@ void pcie_cap_slot_reset(PCIDevice *dev)
                                  PCI_EXP_SLTCTL_HPIE |
                                  PCI_EXP_SLTCTL_CCIE |
                                  PCI_EXP_SLTCTL_PDCE |
-                                 PCI_EXP_SLTCTL_ABPE);
+                                 PCI_EXP_SLTCTL_ABPE |
+                                 PCI_EXP_SLTCTL_DLLSCE);
     pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTCTL,
                                PCI_EXP_SLTCTL_PWR_IND_OFF |
                                PCI_EXP_SLTCTL_ATTN_IND_OFF);
@@ -778,12 +812,17 @@ void pcie_cap_slot_reset(PCIDevice *dev)
         pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTCTL, pic);
     }
 
+    /*
+     * DLLSC (RW1C, default 0, PCIe Base Spec 4.0 section 7.5.3.11) is
+     * only ever set on slots that opted in with pcie_cap_slot_enable_dllsc.
+     */
     pci_word_test_and_clear_mask(exp_cap + PCI_EXP_SLTSTA,
                                  PCI_EXP_SLTSTA_EIS |/* on reset,
                                                         the lock is released */
                                  PCI_EXP_SLTSTA_CC |
                                  PCI_EXP_SLTSTA_PDC |
-                                 PCI_EXP_SLTSTA_ABP);
+                                 PCI_EXP_SLTSTA_ABP |
+                                 PCI_EXP_SLTSTA_DLLSC);
 
     pcie_cap_update_power(dev);
     hotplug_event_update_event_status(dev);
@@ -826,6 +865,8 @@ void pcie_cap_slot_write_config(PCIDevice *dev,
     uint32_t pos = dev->exp.exp_cap;
     uint8_t *exp_cap = dev->config + pos;
     uint16_t sltsta = pci_get_word(exp_cap + PCI_EXP_SLTSTA);
+    PCIESlot *slot;
+    bool unplug;
 
     if (ranges_overlap(addr, len, pos + PCI_EXP_SLTSTA, 2)) {
         /*
@@ -887,12 +928,27 @@ void pcie_cap_slot_write_config(PCIDevice *dev,
      * this is a work around for guests that overwrite
      * control of powered off slots before powering them on.
      */
-    if ((sltsta & PCI_EXP_SLTSTA_PDS) && pcie_sltctl_powered_off(val) &&
-        !pcie_sltctl_powered_off(old_slt_ctl))
-    {
-        pcie_cap_slot_do_unplug(dev);
+    unplug = (sltsta & PCI_EXP_SLTSTA_PDS) && pcie_sltctl_powered_off(val) &&
+             !pcie_sltctl_powered_off(old_slt_ctl);
+    slot = (PCIESlot *)object_dynamic_cast(OBJECT(dev), TYPE_PCIE_SLOT);
+    if (slot) {
+        slot->cc_deferred = false;      /* a new command supersedes */
     }
-    pcie_cap_update_power(dev);
+    if (slot && slot->defer_slot_effects &&
+        slot->defer_slot_effects(slot, unplug)) {
+        if (unplug) {
+            /* Presence is reported now; completion is not delayed. */
+            pcie_cap_slot_mark_empty(dev);
+        } else {
+            /* Power change pending: complete when it has been applied. */
+            slot->cc_deferred = true;
+        }
+    } else {
+        if (unplug) {
+            pcie_cap_slot_do_unplug(dev);
+        }
+        pcie_cap_update_power(dev);
+    }
 
     hotplug_event_notify(dev);
 
@@ -912,7 +968,19 @@ void pcie_cap_slot_write_config(PCIDevice *dev,
      * lock.  However in our case, command is completed instantaneously above,
      * so send a command completion event right now.
      */
-    pcie_cap_slot_event(dev, PCI_EXP_HP_EV_CCI);
+    if (!(slot && slot->cc_deferred)) {
+        pcie_cap_slot_event(dev, PCI_EXP_HP_EV_CCI);
+    }
+}
+
+void pcie_cap_slot_complete_deferred(PCIDevice *dev)
+{
+    PCIESlot *slot = PCIE_SLOT(dev);
+
+    if (slot->cc_deferred) {
+        slot->cc_deferred = false;
+        pcie_cap_slot_event(dev, PCI_EXP_HP_EV_CCI);
+    }
 }
 
 int pcie_cap_slot_post_load(void *opaque, int version_id)
@@ -921,6 +989,113 @@ int pcie_cap_slot_post_load(void *opaque, int version_id)
     hotplug_event_update_event_status(dev);
     pcie_cap_update_power(dev);
     return 0;
+}
+
+/*
+ * Surprise removal: the devices behind the slot are gone without an
+ * eject request to the guest. Unplug them, clear Presence Detect State
+ * and Data Link Layer Link Active, and signal Presence Detect Changed.
+ */
+void pcie_cap_slot_surprise_remove(PCIDevice *dev)
+{
+    uint8_t *exp_cap = dev->config + dev->exp.exp_cap;
+    bool was_active = pci_get_word(exp_cap + PCI_EXP_LNKSTA) &
+                      PCI_EXP_LNKSTA_DLLLA;
+
+    pcie_cap_slot_do_unplug(dev);
+    /*
+     * The link went down: with Data Link Layer State Changed reporting
+     * enabled (pcie_cap_slot_enable_dllsc), signal it as well.
+     */
+    if (was_active && (pci_get_word(dev->wmask + dev->exp.exp_cap +
+                                    PCI_EXP_SLTCTL) & PCI_EXP_SLTCTL_DLLSCE)) {
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTSTA,
+                                   PCI_EXP_SLTSTA_DLLSC);
+    }
+    /* No attention button request is outstanding after a surprise */
+    pci_word_test_and_clear_mask(exp_cap + PCI_EXP_SLTSTA,
+                                 PCI_EXP_SLTSTA_ABP);
+    hotplug_event_notify(dev);
+}
+
+/*
+ * Opt-in Data Link Layer State Changed reporting for a hot-plug slot
+ * whose port advertises Data Link Layer Link Active Reporting Capable
+ * (PCIe Base Spec 4.0 sections 7.5.3.10 and 7.5.3.11: DLLSCE in Slot
+ * Control, RW1C DLLSC in Slot Status). The link coming up on a hot
+ * insertion and going down on a surprise removal set DLLSC; slot reset
+ * clears it.
+ */
+void pcie_cap_slot_enable_dllsc(PCIDevice *dev)
+{
+    uint32_t pos = dev->exp.exp_cap;
+
+    if (!(pci_get_long(dev->config + pos + PCI_EXP_LNKCAP) &
+          PCI_EXP_LNKCAP_DLLLARC)) {
+        return;
+    }
+    pci_word_test_and_set_mask(dev->wmask + pos + PCI_EXP_SLTCTL,
+                               PCI_EXP_SLTCTL_DLLSCE);
+    pci_word_test_and_set_mask(dev->w1cmask + pos + PCI_EXP_SLTSTA,
+                               PCI_EXP_SLTSTA_DLLSC);
+}
+
+/*
+ * The link behind an occupied slot went down or came back up without the
+ * device leaving (a link retrain): Data Link Layer Link Active follows
+ * it and, with DLLSC reporting enabled (pcie_cap_slot_enable_dllsc),
+ * Data Link Layer State Changed is signalled (PCIe Base Spec 4.0
+ * sections 7.5.3.8 and 7.5.3.11). Presence Detect State is not touched.
+ */
+void pcie_cap_slot_link_change(PCIDevice *dev, bool up)
+{
+    uint8_t *exp_cap = dev->config + dev->exp.exp_cap;
+    bool was = pci_get_word(exp_cap + PCI_EXP_LNKSTA) & PCI_EXP_LNKSTA_DLLLA;
+
+    if (!(pci_get_long(exp_cap + PCI_EXP_LNKCAP) & PCI_EXP_LNKCAP_DLLLARC) ||
+        was == up) {
+        return;
+    }
+    if (up) {
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA,
+                                   PCI_EXP_LNKSTA_DLLLA);
+    } else {
+        pci_word_test_and_clear_mask(exp_cap + PCI_EXP_LNKSTA,
+                                     PCI_EXP_LNKSTA_DLLLA);
+    }
+    if (pci_get_word(dev->wmask + dev->exp.exp_cap + PCI_EXP_SLTCTL) &
+        PCI_EXP_SLTCTL_DLLSCE) {
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTSTA,
+                                   PCI_EXP_SLTSTA_DLLSC);
+        hotplug_event_notify(dev);
+    }
+}
+
+void pcie_cap_slot_set_presence(PCIDevice *dev, bool present, bool notify)
+{
+    uint8_t *exp_cap = dev->config + dev->exp.exp_cap;
+    bool was = pci_get_word(exp_cap + PCI_EXP_SLTSTA) & PCI_EXP_SLTSTA_PDS;
+
+    if (present) {
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTSTA,
+                                   PCI_EXP_SLTSTA_PDS);
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA,
+                                   PCI_EXP_LNKSTA_DLLLA);
+    } else {
+        pci_word_test_and_clear_mask(exp_cap + PCI_EXP_SLTSTA,
+                                     PCI_EXP_SLTSTA_PDS);
+        pci_word_test_and_clear_mask(exp_cap + PCI_EXP_LNKSTA,
+                                     PCI_EXP_LNKSTA_DLLLA);
+    }
+    if (!notify || was == present) {
+        return;
+    }
+    if (pci_get_word(dev->wmask + dev->exp.exp_cap + PCI_EXP_SLTCTL) &
+        PCI_EXP_SLTCTL_DLLSCE) {
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_SLTSTA,
+                                   PCI_EXP_SLTSTA_DLLSC);
+    }
+    pcie_cap_slot_event(dev, PCI_EXP_HP_EV_PDC);
 }
 
 void pcie_cap_slot_push_attention_button(PCIDevice *dev)

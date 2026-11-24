@@ -60,7 +60,46 @@ typedef struct AcpiPciHpState {
     uint16_t io_len;
     bool use_acpi_hotplug_bridge;
     bool use_acpi_root_pci_hotplug;
+    Object *owner;              /* the ACPI device that raises the GPE */
 } AcpiPciHpState;
+
+/*
+ * A cold-plugged PCI device implementing this interface takes part in
+ * ACPI PCI hot-plug on its own slot while it stays realized. QEMU does
+ * not otherwise describe cold-plugged bridges as hot-pluggable. The
+ * device decides whether its slot gets _EJ0 and notifications, raises
+ * the notifications itself with acpi_pcihp_slot_owner_notify(), and is
+ * told about a guest eject (_EJ0) instead of being unrealized. Where a
+ * normal slot gets a Device Check, an owner's slot gets a Bus Check:
+ * the guest re-enumerates the owner and everything below it, as after
+ * a platform's hot-plug event on a root port.
+ * (usb4-emu: the root bridge of an emulated Thunderbolt controller,
+ * whose whole tree leaves the guest's view and comes back.)
+ */
+#define TYPE_ACPI_PCIHP_SLOT_OWNER "acpi-pcihp-slot-owner"
+typedef struct AcpiPciHpSlotOwnerClass {
+    InterfaceClass parent_class;
+    /* The slot is described and handled as hot-pluggable. */
+    bool (*hotpluggable)(PCIDevice *dev);
+    /* The guest ejected the slot (_EJ0). The device stays realized. */
+    void (*ejected)(PCIDevice *dev);
+} AcpiPciHpSlotOwnerClass;
+DECLARE_CLASS_CHECKERS(AcpiPciHpSlotOwnerClass, ACPI_PCIHP_SLOT_OWNER,
+                       TYPE_ACPI_PCIHP_SLOT_OWNER)
+
+/* Notify values (ACPI 6.5 table 5.207) a slot owner can raise. */
+#define ACPI_PCIHP_NOTIFY_BUS_CHECK 0
+#define ACPI_PCIHP_NOTIFY_EJECT_REQUEST 3
+
+/*
+ * Raise a Bus Check or an Eject Request on the slot of @dev, a slot
+ * owner on a bus with ACPI PCI hot-plug. False (with @errp set) if the
+ * slot has no ACPI hot-plug.
+ */
+bool acpi_pcihp_slot_owner_notify(PCIDevice *dev, uint32_t event,
+                                  Error **errp);
+/* The slot of @dev is described with ACPI hot-plug (_EJ0, DVNT). */
+bool acpi_pcihp_slot_owner_has_hotplug(PCIDevice *dev);
 
 void acpi_pcihp_init(Object *owner, AcpiPciHpState *,
                      MemoryRegion *io, uint16_t io_base);

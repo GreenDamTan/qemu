@@ -69,6 +69,7 @@
 #include "hw/acpi/aml-build.h"
 #include "hw/acpi/utils.h"
 #include "hw/acpi/pci.h"
+#include "hw/usb4/usb4-acpi.h"
 #include "hw/acpi/cxl.h"
 
 #include "qom/qom-qobject.h"
@@ -899,7 +900,17 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
         aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0A08")));
         aml_append(dev, aml_name_decl("_CID", aml_eisaid("PNP0A03")));
         aml_append(dev, aml_name_decl("_UID", aml_int(pcmc->pci_root_uid)));
-        aml_append(dev, build_pci_host_bridge_osc_method(!pm->pcihp_bridge_en));
+        if (usb4_acpi_tb3_assist_present()) {
+            /*
+             * Thunderbolt BIOS Assist (ICM-PROTOCOL.md 11.3): the
+             * platform keeps native hot-plug, SHPC, PME, AER and the
+             * PCIe capability; the OS gets LTR (bit 5) and DPC (bit 7).
+             */
+            aml_append(dev, build_pci_host_bridge_osc_method_mask(0xa0));
+        } else {
+            aml_append(dev,
+                       build_pci_host_bridge_osc_method(!pm->pcihp_bridge_en));
+        }
         aml_append(dev, build_pci_bridge_edsm());
         aml_append(sb_scope, dev);
         if (mcfg_valid) {
@@ -1203,6 +1214,8 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
             }
             aml_append(sb_scope, ascope);
         }
+        /* USB4 native CM grants (\_SB._OSC), usb4-generic profile only */
+        usb4_acpi_build_sb(sb_scope);
     }
 
 #ifdef CONFIG_TPM

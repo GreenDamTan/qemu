@@ -506,6 +506,19 @@ static int qemu_debug_requested(void)
 /*
  * Reset the VM. Issue an event unless @reason is SHUTDOWN_CAUSE_NONE.
  */
+static NotifierList post_reset_notifiers =
+    NOTIFIER_LIST_INITIALIZER(post_reset_notifiers);
+
+void qemu_add_post_reset_notifier(Notifier *n)
+{
+    notifier_list_add(&post_reset_notifiers, n);
+}
+
+void qemu_remove_post_reset_notifier(Notifier *n)
+{
+    notifier_remove(n);
+}
+
 void qemu_system_reset(ShutdownCause reason)
 {
     MachineClass *mc = current_machine ? MACHINE_GET_CLASS(current_machine) : NULL;
@@ -555,6 +568,7 @@ void qemu_system_reset(ShutdownCause reason)
     } else {
         qemu_devices_reset(type);
     }
+    notifier_list_notify(&post_reset_notifiers, NULL);
     switch (reason) {
     case SHUTDOWN_CAUSE_NONE:
     case SHUTDOWN_CAUSE_SUBSYSTEM_RESET:

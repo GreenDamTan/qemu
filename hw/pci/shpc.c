@@ -64,10 +64,6 @@
 #define SHPC_SLOT_STATE_SHIFT \
     ctz32(SHPC_SLOT_STATE_MASK)
 
-#define SHPC_STATE_NO       0x0
-#define SHPC_STATE_PWRONLY  0x1
-#define SHPC_STATE_ENABLED  0x2
-#define SHPC_STATE_DISABLED 0x3
 
 #define SHPC_SLOT_PWR_LED_MASK   0xC
 #define SHPC_SLOT_PWR_LED_SHIFT \
@@ -306,6 +302,10 @@ static void shpc_slot_command(PCIDevice *d, uint8_t target,
         return;
     }
 
+    if (shpc->observer && shpc->observer->slot_command) {
+        shpc->observer->slot_command(d, slot, state);
+    }
+
     if (old_state == SHPC_STATE_ENABLED && state == SHPC_STATE_PWRONLY) {
         shpc_invalid_command(shpc);
         return;
@@ -351,7 +351,10 @@ static void shpc_slot_command(PCIDevice *d, uint8_t target,
     if (!shpc_slot_is_off(old_state, old_power, old_attn) &&
         shpc_slot_is_off(state, power, attn))
     {
-        shpc_free_devices_in_slot(shpc, slot);
+        if (!(shpc->observer && shpc->observer->defer_free &&
+              shpc->observer->defer_free(d, slot))) {
+            shpc_free_devices_in_slot(shpc, slot);
+        }
         shpc_set_status(shpc, slot, 1, SHPC_SLOT_STATUS_MRL_OPEN);
         shpc_set_status(shpc, slot, SHPC_SLOT_STATUS_PRSNT_EMPTY,
                         SHPC_SLOT_STATUS_PRSNT_MASK);
@@ -461,6 +464,9 @@ static void shpc_write(PCIDevice *d, unsigned addr, uint64_t val, int l)
         shpc_command(d);
     }
     shpc_interrupt_update(d);
+    if (shpc->observer && shpc->observer->post_write) {
+        shpc->observer->post_write(d);
+    }
 }
 
 static uint64_t shpc_read(PCIDevice *d, unsigned addr, int l)
@@ -558,6 +564,81 @@ static bool shpc_device_get_slot(PCIDevice *affected_dev, int *slot,
     }
 
     return true;
+}
+
+int shpc_slot_index(PCIDevice *d, PCIDevice *child)
+{
+    int slot;
+
+    if (!shpc_device_get_slot(child, &slot, d->shpc, NULL)) {
+        return -1;
+    }
+    return slot;
+}
+
+uint8_t shpc_slot_state(PCIDevice *d, int slot)
+{
+    return shpc_get_status(d->shpc, slot, SHPC_SLOT_STATE_MASK);
+}
+
+/* Changes the slot state only; indicators are left alone. */
+void shpc_slot_set_state(PCIDevice *d, int slot, uint8_t state)
+{
+    shpc_set_status(d->shpc, slot, state, SHPC_SLOT_STATE_MASK);
+}
+
+/* The guest-programmed part of a slot and of the SERR/INT register */
+#define SHPC_GUEST_SLOT_CTL (SHPC_SLOT_STATE_MASK | SHPC_SLOT_PWR_LED_MASK | \
+                             SHPC_SLOT_ATTN_LED_MASK)
+#define SHPC_GUEST_SERR_INT (SHPC_INT_DIS | SHPC_SERR_DIS | \
+                             SHPC_CMD_INT_DIS | SHPC_ARB_SERR_DIS)
+
+void shpc_save_guest_state(PCIDevice *d, SHPCGuestState *st)
+{
+    SHPCDevice *shpc = d->shpc;
+
+    st->nslots = MIN(shpc->nslots, SHPC_GUEST_SLOTS);
+    for (int i = 0; i < st->nslots; i++) {
+        st->slot_ctl[i] = shpc->config[SHPC_SLOT_STATUS(i)] &
+                          SHPC_GUEST_SLOT_CTL;
+        st->slot_mask[i] = shpc->config[SHPC_SLOT_EVENT_SERR_INT_DIS(d, i)];
+    }
+    st->serr_int_mask = shpc->config[SHPC_SERR_INT] & SHPC_GUEST_SERR_INT;
+}
+
+void shpc_restore_guest_state(PCIDevice *d, const SHPCGuestState *st)
+{
+    SHPCDevice *shpc = d->shpc;
+
+    for (int i = 0; i < MIN(st->nslots, shpc->nslots); i++) {
+        shpc->config[SHPC_SLOT_STATUS(i)] =
+            (shpc->config[SHPC_SLOT_STATUS(i)] & ~SHPC_GUEST_SLOT_CTL) |
+            st->slot_ctl[i];
+        shpc->config[SHPC_SLOT_EVENT_SERR_INT_DIS(d, i)] = st->slot_mask[i];
+    }
+    shpc->config[SHPC_SERR_INT] =
+        (shpc->config[SHPC_SERR_INT] & ~SHPC_GUEST_SERR_INT) |
+        st->serr_int_mask;
+    shpc_interrupt_update(d);
+}
+
+uint8_t shpc_slot_event_latch(PCIDevice *d, int slot)
+{
+    return d->shpc->config[SHPC_SLOT_EVENT_LATCH(slot)];
+}
+
+void shpc_surprise_remove(PCIDevice *d, int slot)
+{
+    SHPCDevice *shpc = d->shpc;
+
+    shpc_free_devices_in_slot(shpc, slot);
+    shpc_set_status(shpc, slot, 1, SHPC_SLOT_STATUS_MRL_OPEN);
+    shpc_set_status(shpc, slot, SHPC_SLOT_STATUS_PRSNT_EMPTY,
+                    SHPC_SLOT_STATUS_PRSNT_MASK);
+    shpc->config[SHPC_SLOT_EVENT_LATCH(slot)] |=
+        SHPC_SLOT_EVENT_MRL |
+        SHPC_SLOT_EVENT_PRESENCE;
+    shpc_interrupt_update(d);
 }
 
 void shpc_device_plug_cb(HotplugHandler *hotplug_dev, DeviceState *dev,
@@ -750,7 +831,8 @@ void shpc_cap_write_config(PCIDevice *d, uint32_t addr, uint32_t val, int l)
     }
     if (ranges_overlap(addr, l, d->shpc->cap + SHPC_CAP_DWORD_DATA, 4)) {
         unsigned dword_data;
-        dword_data = pci_get_long(d->shpc->config + d->shpc->cap
+        /* The data register lives in PCI config space, not the WRS. */
+        dword_data = pci_get_long(d->config + d->shpc->cap
                                   + SHPC_CAP_DWORD_DATA);
         shpc_write(d, shpc_cap_dword(d) * 4, dword_data, 4);
     }

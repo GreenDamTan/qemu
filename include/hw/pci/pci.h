@@ -1087,6 +1087,8 @@ void lsi53c8xx_handle_legacy_cmdline(DeviceState *lsi_dev);
 qemu_irq pci_allocate_irq(PCIDevice *pci_dev);
 void pci_set_irq(PCIDevice *pci_dev, int level);
 int pci_irq_disabled(PCIDevice *d);
+void pci_bus_set_access_gated(PCIBus *bus, bool gated);
+bool pci_bus_access_gated(PCIBus *bus);
 
 static inline void pci_irq_assert(PCIDevice *pci_dev)
 {
