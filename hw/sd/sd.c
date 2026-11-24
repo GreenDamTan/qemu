@@ -461,8 +461,25 @@ static void sd_set_scr(SDState *sd)
 #define MDT_YR  2006
 #define MDT_MON 2
 
+static bool sd_set_configured_cid(SDState *sd)
+{
+    if (!sd->cid_config) {
+        return false;
+    }
+    /* Validated before realize; restore the configured CID on reset. */
+    for (unsigned i = 0; i < sizeof(sd->cid); i++) {
+        sd->cid[i] = (g_ascii_xdigit_value(sd->cid_config[2 * i]) << 4) |
+                     g_ascii_xdigit_value(sd->cid_config[2 * i + 1]);
+    }
+    return true;
+}
+
 static void sd_set_cid(SDState *sd)
 {
+    if (sd_set_configured_cid(sd)) {
+        return;
+    }
+
     sd->cid[0] = MID;       /* Fake card manufacturer ID (MID) */
     sd->cid[1] = OID[0];    /* OEM/Application ID (OID) */
     sd->cid[2] = OID[1];
@@ -481,12 +498,7 @@ static void sd_set_cid(SDState *sd)
 
 static void emmc_set_cid(SDState *sd)
 {
-    if (sd->cid_config) {
-        /* Validated before realize; restore the configured CID on reset. */
-        for (unsigned i = 0; i < sizeof(sd->cid); i++) {
-            sd->cid[i] = (g_ascii_xdigit_value(sd->cid_config[2 * i]) << 4) |
-                         g_ascii_xdigit_value(sd->cid_config[2 * i + 1]);
-        }
+    if (sd_set_configured_cid(sd)) {
         return;
     }
 
@@ -3148,6 +3160,20 @@ static void sd_realize(DeviceState *dev, Error **errp)
     int64_t blk_size = -ENOMEDIUM;
     int ret;
 
+    if (sd->cid_config) {
+        bool valid = strlen(sd->cid_config) == 2 * sizeof(sd->cid);
+
+        for (unsigned i = 0; valid && i < 2 * sizeof(sd->cid); i++) {
+            valid = g_ascii_isxdigit(sd->cid_config[i]);
+        }
+        if (!valid) {
+            error_setg(errp, "%s cid must contain exactly 32 "
+                       "hexadecimal characters",
+                       sd_is_emmc(sd) ? "eMMC" : "SD card");
+            return;
+        }
+    }
+
     switch (sd->spec_version) {
     case SD_PHY_SPECv2_00_VERS
      ... SD_PHY_SPECv3_01_VERS:
@@ -3223,21 +3249,6 @@ static void emmc_realize(DeviceState *dev, Error **errp)
 {
     SDState *sd = SDMMC_COMMON(dev);
 
-    if (sd->cid_config) {
-        if (strlen(sd->cid_config) != 2 * sizeof(sd->cid)) {
-            error_setg(errp,
-                       "eMMC cid must contain exactly 32 hexadecimal characters");
-            return;
-        }
-        for (unsigned i = 0; i < 2 * sizeof(sd->cid); i++) {
-            if (!g_ascii_isxdigit(sd->cid_config[i])) {
-                error_setg(errp,
-                           "eMMC cid must contain exactly 32 hexadecimal characters");
-                return;
-            }
-        }
-    }
-
     sd->spec_version = SD_PHY_SPECv3_01_VERS; /* Actually v4.5 */
 
     sd_realize(dev, errp);
@@ -3248,6 +3259,7 @@ static const Property sdmmc_common_properties[] = {
 };
 
 static const Property sd_properties[] = {
+    DEFINE_PROP_STRING("cid", SDState, cid_config),
     DEFINE_PROP_UINT8("spec_version", SDState,
                       spec_version, SD_PHY_SPECv3_01_VERS),
 };
