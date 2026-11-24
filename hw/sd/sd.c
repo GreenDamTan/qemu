@@ -892,6 +892,30 @@ static uint32_t sd_part_offset(SDState *sd)
     }
 }
 
+static bool sd_part_is_rpmb(SDState *sd)
+{
+    return sd_is_emmc(sd) &&
+           (sd->ext_csd[EXT_CSD_PART_CONFIG] & EXT_CSD_PART_CONFIG_ACC_MASK) ==
+           EXT_CSD_PART_CONFIG_ACC_RPMB;
+}
+
+static uint64_t sd_part_size(SDState *sd)
+{
+    if (sd_is_emmc(sd)) {
+        unsigned int part = sd->ext_csd[EXT_CSD_PART_CONFIG] &
+                            EXT_CSD_PART_CONFIG_ACC_MASK;
+
+        switch (part) {
+        case EXT_CSD_PART_CONFIG_ACC_BOOT1:
+        case EXT_CSD_PART_CONFIG_ACC_BOOT2:
+            return sd->boot_part_size;
+        case EXT_CSD_PART_CONFIG_ACC_RPMB:
+            return sd->rpmb_part_size;
+        }
+    }
+    return sd->size;
+}
+
 static uint64_t sd_req_get_address(SDState *sd, SDRequest req)
 {
     uint64_t addr;
@@ -1196,11 +1220,30 @@ static bool rpmb_calc_hmac(SDState *sd, const RPMBDataFrame *frame,
     return success;
 }
 
+static bool emmc_rpmb_range_valid(SDState *sd, unsigned int block,
+                                   unsigned int count)
+{
+    uint64_t blocks = sd->rpmb_part_size / RPMB_DATA_LEN;
+
+    return count && block < blocks && count <= blocks - block;
+}
+
 static void emmc_rpmb_blk_read(SDState *sd, uint64_t addr, uint32_t len)
 {
     uint16_t resp = lduw_be_p(&sd->rpmb.result.req_resp);
     uint16_t result = lduw_be_p(&sd->rpmb.result.result);
     unsigned int curr_block = 0;
+
+    if ((result & ~RPMB_RESULT_COUTER_EXPIRED) == RPMB_RESULT_OK &&
+        resp == RPMB_RESP(RPMB_REQ_AUTH_DATA_READ) &&
+        sd->rpmb.result.block_count == 0 &&
+        !emmc_rpmb_range_valid(sd, lduw_be_p(&sd->rpmb.result.address),
+                               sd->multi_blk_cnt)) {
+        result = RPMB_RESULT_ADDRESS_FAILURE |
+                 (result & RPMB_RESULT_COUTER_EXPIRED);
+        stw_be_p(&sd->rpmb.result.result, result);
+        memset(sd->rpmb.result.data, 0, sizeof(sd->rpmb.result.data));
+    }
 
     if ((result & ~RPMB_RESULT_COUTER_EXPIRED) == RPMB_RESULT_OK &&
         resp == RPMB_RESP(RPMB_REQ_AUTH_DATA_READ)) {
@@ -1289,6 +1332,11 @@ static void emmc_rpmb_blk_write(SDState *sd, uint64_t addr, uint32_t len)
             stw_be_p(&sd->rpmb.result.result, RPMB_RESULT_COUNTER_FAILURE);
             break;
         }
+        if (!emmc_rpmb_range_valid(sd, lduw_be_p(&frame->address), 1)) {
+            stw_be_p(&sd->rpmb.result.result, RPMB_RESULT_ADDRESS_FAILURE);
+            stl_be_p(&sd->rpmb.result.write_counter, sd->rpmb.write_counter);
+            break;
+        }
         sd->rpmb.result.address = frame->address;
         addr = lduw_be_p(&frame->address) * RPMB_DATA_LEN + sd_part_offset(sd);
         if (blk_pwrite(sd->blk, addr, RPMB_DATA_LEN, frame->data, 0) < 0) {
@@ -1340,7 +1388,8 @@ static void sd_erase(SDState *sd)
         sdsc = false;
     }
 
-    if (erase_start > sd->size || erase_end > sd->size) {
+    if (erase_start > erase_end || erase_start >= sd_part_size(sd) ||
+        erase_end > sd_part_size(sd) - erase_len) {
         sd->card_status |= OUT_OF_RANGE;
         sd->erase_start = INVALID_ADDRESS;
         sd->erase_end = INVALID_ADDRESS;
@@ -1555,10 +1604,16 @@ static void sd_lock_command(SDState *sd)
 static bool address_in_range(SDState *sd, const char *desc,
                              uint64_t addr, uint32_t length)
 {
-    if (addr + length > sd->size) {
+    uint64_t size = sd_part_size(sd);
+
+    /* RPMB command addresses describe transport frames, not storage blocks. */
+    if (sd_part_is_rpmb(sd)) {
+        return true;
+    }
+    if (addr > size || length > size - addr) {
         qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s offset %"PRIu64" > card %"PRIu64" [%%%u]\n",
-                      desc, addr, sd->size, length);
+                      "%s offset %"PRIu64" > partition %"PRIu64" [%%%u]\n",
+                      desc, addr, size, length);
         sd->card_status |= ADDRESS_ERROR;
         return false;
     }
@@ -1975,6 +2030,9 @@ static sd_rsp_type_t sd_cmd_READ_SINGLE_BLOCK(SDState *sd, SDRequest req)
 {
     uint64_t addr;
 
+    if (sd_part_is_rpmb(sd)) {
+        return sd_cmd_illegal(sd, req);
+    }
     if (sd->state != sd_transfer_state) {
         return sd_invalid_state_for_cmd(sd, req);
     }
@@ -2025,6 +2083,9 @@ static sd_rsp_type_t sd_cmd_WRITE_SINGLE_BLOCK(SDState *sd, SDRequest req)
 {
     uint64_t addr;
 
+    if (sd_part_is_rpmb(sd)) {
+        return sd_cmd_illegal(sd, req);
+    }
     if (sd->state != sd_transfer_state) {
         return sd_invalid_state_for_cmd(sd, req);
     }
@@ -2127,6 +2188,9 @@ static sd_rsp_type_t sd_cmd_SEND_WRITE_PROT(SDState *sd, SDRequest req)
 /* CMD32 */
 static sd_rsp_type_t sd_cmd_ERASE_WR_BLK_START(SDState *sd, SDRequest req)
 {
+    if (sd_part_is_rpmb(sd)) {
+        return sd_cmd_illegal(sd, req);
+    }
     if (sd->state != sd_transfer_state) {
         return sd_invalid_state_for_cmd(sd, req);
     }
@@ -2137,6 +2201,9 @@ static sd_rsp_type_t sd_cmd_ERASE_WR_BLK_START(SDState *sd, SDRequest req)
 /* CMD33 */
 static sd_rsp_type_t sd_cmd_ERASE_WR_BLK_END(SDState *sd, SDRequest req)
 {
+    if (sd_part_is_rpmb(sd)) {
+        return sd_cmd_illegal(sd, req);
+    }
     if (sd->state != sd_transfer_state) {
         return sd_invalid_state_for_cmd(sd, req);
     }
@@ -2147,6 +2214,9 @@ static sd_rsp_type_t sd_cmd_ERASE_WR_BLK_END(SDState *sd, SDRequest req)
 /* CMD38 */
 static sd_rsp_type_t sd_cmd_ERASE(SDState *sd, SDRequest req)
 {
+    if (sd_part_is_rpmb(sd)) {
+        return sd_cmd_illegal(sd, req);
+    }
     if (sd->state != sd_transfer_state) {
         return sd_invalid_state_for_cmd(sd, req);
     }
@@ -2371,6 +2441,10 @@ static sd_rsp_type_t sd_normal_command(SDState *sd, SDRequest req)
         switch (sd->state) {
         case sd_transfer_state:
 
+            if (sd_part_is_rpmb(sd)) {
+                /* Each transport read has its own frame count and bounds. */
+                sd->rpmb.result.block_count = 0;
+            }
             if (!address_in_range(sd, "READ_BLOCK", addr, sd->blk_len)) {
                 return sd_r1;
             }
