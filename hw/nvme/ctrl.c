@@ -2514,6 +2514,11 @@ typedef struct NvmeDSMAIOCB {
     NvmeDsmRange *range;
     unsigned int nr;
     unsigned int idx;
+
+    QEMUIOVector mdata_iov;
+    uint8_t *mdata;
+    uint64_t mdata_offset;
+    uint64_t mdata_remaining;
 } NvmeDSMAIOCB;
 
 static void nvme_dsm_cancel(BlockAIOCB *aiocb)
@@ -2543,6 +2548,29 @@ static const AIOCBInfo nvme_dsm_aiocb_info = {
 
 static void nvme_dsm_cb(void *opaque, int ret);
 
+/* Keep memory bounded even for large DSM ranges and metadata formats. */
+static void nvme_dsm_pi_cb(void *opaque, int ret)
+{
+    NvmeDSMAIOCB *iocb = opaque;
+    size_t length;
+
+    if (ret < 0 || iocb->ret < 0 || !iocb->mdata_remaining) {
+        qemu_iovec_destroy(&iocb->mdata_iov);
+        g_free(iocb->mdata);
+        nvme_dsm_cb(iocb, ret);
+        return;
+    }
+
+    length = MIN(iocb->mdata_iov.size, iocb->mdata_remaining);
+    iocb->mdata_iov.iov[0].iov_len = length;
+    iocb->mdata_iov.size = length;
+    iocb->mdata_remaining -= length;
+    iocb->aiocb = blk_aio_pwritev(iocb->req->ns->blkconf.blk,
+                                iocb->mdata_offset, &iocb->mdata_iov, 0,
+                                nvme_dsm_pi_cb, iocb);
+    iocb->mdata_offset += length;
+}
+
 static void nvme_dsm_md_cb(void *opaque, int ret)
 {
     NvmeDSMAIOCB *iocb = opaque;
@@ -2559,6 +2587,29 @@ static void nvme_dsm_md_cb(void *opaque, int ret)
     range = &iocb->range[iocb->idx - 1];
     slba = le64_to_cpu(range->slba);
     nlb = le32_to_cpu(range->nlb);
+
+    if (NVME_ID_NS_DPS_TYPE(ns->id_ns.dps)) {
+        size_t length = MIN(nlb, 64 * KiB / ns->lbaf.ms) * ns->lbaf.ms;
+        size_t pil = ns->id_ns.dps & NVME_ID_NS_DPS_FIRST_EIGHT ?
+            0 : ns->lbaf.ms - nvme_pi_tuple_size(ns);
+
+        /*
+         * Mark deallocated LBAs as unwritten. Zero PI contains invalid
+         * reference tags. Synthesizing the marker only while the data is a
+         * sparse zero loses it when a neighboring write allocates the extent.
+         * This is also needed when the backend ignores discard requests.
+         */
+        iocb->mdata = g_malloc0(length);
+        for (size_t pos = pil; pos < length; pos += ns->lbaf.ms) {
+            memset(iocb->mdata + pos, 0xff, nvme_pi_tuple_size(ns));
+        }
+        qemu_iovec_init(&iocb->mdata_iov, 1);
+        qemu_iovec_add(&iocb->mdata_iov, iocb->mdata, length);
+        iocb->mdata_offset = nvme_moff(ns, slba);
+        iocb->mdata_remaining = nvme_m2b(ns, nlb);
+        nvme_dsm_pi_cb(iocb, 0);
+        return;
+    }
 
     /*
      * Check that all block were discarded (zeroed); otherwise we do not zero
