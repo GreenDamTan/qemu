@@ -18,6 +18,7 @@
 #ifndef HW_USB4_INTERNAL_H
 #define HW_USB4_INTERNAL_H
 
+#include "qapi/qapi-types-common.h"
 #include "hw/usb4/usb4.h"
 
 /* ------------------------------------------------------------------ */
@@ -358,6 +359,8 @@ void usb4_tunnel_retrain_recheck(void);
  * attachment life the reset began.
  */
 void usb4_tunnel_port_reattach(USB4TunnelPort *p, USB4Device *dev);
+bool usb4_tunnel_port_set_dock_nvme(USB4TunnelPort *p, USB4Device *dev,
+                                   bool disconnected, Error **errp);
 void usb4_tunnel_port_set_state(USB4TunnelPort *p, USB4Device *dev,
                                 USB4TunnelState st, USB4TunnelReason why);
 
@@ -431,7 +434,12 @@ bool usb4_fabric_cfg_write(USB4Fabric *f, uint64_t route, unsigned cs,
 /* Accessors the fabric uses on a device router object. */
 USB4Dialect usb4_device_dialect(USB4Device *d);
 const char *usb4_device_nvme_drive(USB4Device *d);  /* blockdev id */
+bool usb4_device_dock_nvme_hotplug(USB4Device *d);
+bool usb4_device_nvme_disconnected(USB4Device *d);
 const char *usb4_device_nvme_serial(USB4Device *d);
+const char *usb4_device_nvme_model(USB4Device *d);
+const char *usb4_device_nvme_firmware(USB4Device *d);
+OnOffAuto usb4_device_nvme_use_intel_id(USB4Device *d);
 /* nvme-ns layout "nsid:drive[;...]" and Identify NN (docs/HARNESS.md) */
 const char *usb4_device_nvme_namespaces(USB4Device *d);
 uint32_t usb4_device_nvme_nn(USB4Device *d);
