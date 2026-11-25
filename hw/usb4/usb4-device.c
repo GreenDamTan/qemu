@@ -67,6 +67,8 @@ struct USB4Device {
     char *dialect_str;      /* "usb4" or "tb3" */
     char *drive;            /* -drive / -blockdev id for the NVMe */
     char *serial;
+    bool dock_nvme_hotplug;
+    bool nvme_disconnected;
     char *nvme_namespaces;  /* "nsid:drive[;...]", docs/HARNESS.md */
     uint32_t nvme_nn;       /* NVMe Identify NN (0: default) */
     char *vendor_name;      /* DROM strings */
@@ -139,6 +141,16 @@ USB4Dialect usb4_device_dialect(USB4Device *d)
 const char *usb4_device_nvme_drive(USB4Device *d)
 {
     return d->drive;
+}
+
+bool usb4_device_dock_nvme_hotplug(USB4Device *d)
+{
+    return d->dock_nvme_hotplug;
+}
+
+bool usb4_device_nvme_disconnected(USB4Device *d)
+{
+    return d->nvme_disconnected;
 }
 
 const char *usb4_device_nvme_serial(USB4Device *d)
@@ -443,6 +455,17 @@ static void usb4_device_realize(DeviceState *dev, Error **errp)
                    "dialect=usb4, downstream-ports=0 and dock=off");
         return;
     }
+    if (d->dock_nvme_hotplug &&
+        (!d->dock || !d->drive || !*d->drive || d->nvme_namespaces)) {
+        error_setg(errp, "usb4-device: x-dock-nvme-hotplug needs a dock with "
+                   "drive= and no explicit namespace layout");
+        return;
+    }
+    if (d->nvme_disconnected && !d->dock_nvme_hotplug) {
+        error_setg(errp, "usb4-device: x-nvme-disconnected needs "
+                   "x-dock-nvme-hotplug");
+        return;
+    }
     if (d->usb3_devs && *d->usb3_devs) {
         /*
          * A USB3 tunnel needs a USB3 Gen X Upstream adapter here and a
@@ -574,6 +597,8 @@ static const Property usb4_device_properties[] = {
     /* A string on purpose: DEFINE_PROP_DRIVE would attach the backend. */
     DEFINE_PROP_STRING("drive", USB4Device, drive),
     DEFINE_PROP_STRING("serial", USB4Device, serial),
+    DEFINE_PROP_BOOL("x-dock-nvme-hotplug", USB4Device, dock_nvme_hotplug,
+                     false),
     DEFINE_PROP_STRING("nvme-namespaces", USB4Device, nvme_namespaces),
     DEFINE_PROP_UINT32("nvme-nn", USB4Device, nvme_nn, 0),
     DEFINE_PROP_STRING("vendor-name", USB4Device, vendor_name),
@@ -696,10 +721,50 @@ static char *usb4_device_get_usb3(Object *obj, Error **errp)
                            d->usb3_ups, d->usb3_downs, att);
 }
 
+static bool usb4_device_get_nvme_disconnected(Object *obj, Error **errp)
+{
+    return USB4_DEVICE(obj)->nvme_disconnected;
+}
+
+static void usb4_device_set_nvme_disconnected(Object *obj, bool disconnected,
+                                             Error **errp)
+{
+    USB4Device *d = USB4_DEVICE(obj);
+    USB4TunnelPort *port;
+
+    if (!DEVICE(d)->realized) {
+        d->nvme_disconnected = disconnected;
+        return;
+    }
+    if (!d->dock_nvme_hotplug) {
+        error_setg(errp, "The dock was started without x-dock-nvme-hotplug");
+        return;
+    }
+    if (d->nvme_disconnected == disconnected) {
+        return;
+    }
+    if (d->parent_dev) {
+        port = d->parent_dev->dfp_target[d->port];
+    } else {
+        port = d->parent ? NULL :
+               usb4_host_get_port_tunnel(d->host, d->port);
+    }
+    if (!usb4_tunnel_port_set_dock_nvme(port, d, disconnected, errp)) {
+        return;
+    }
+    d->nvme_disconnected = disconnected;
+}
+
 static void usb4_device_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    object_class_property_add_bool(klass, "x-nvme-disconnected",
+                                   usb4_device_get_nvme_disconnected,
+                                   usb4_device_set_nvme_disconnected);
+    object_class_property_set_description(klass, "x-nvme-disconnected",
+        "Disconnect only the dock's NVMe namespace, retaining the backend "
+        "and the other dock devices");
     object_class_property_add_bool(klass, "x-attached",
                                    usb4_device_get_attached, NULL);
     object_class_property_add_str(klass, "x-pcie-down",
