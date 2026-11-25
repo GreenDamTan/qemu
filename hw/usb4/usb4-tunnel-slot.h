@@ -140,9 +140,14 @@ struct USB4TunnelSlot {
     USB4TunnelReason reason;
     char *up_drive;             /* endpoint parameters for the next insert */
     char *up_serial;
+    char *up_nvme_model;
+    char *up_nvme_firmware;
+    OnOffAuto up_nvme_use_intel_id;
     char *up_namespaces;
     uint32_t up_nn;
     bool up_dock;               /* insert a dock, not a single NVMe */
+    bool up_dock_nvme_hotplug;
+    bool up_nvme_disconnected;
     bool up_asm2464;            /* the ASM2464's switch, then the NVMe */
     char *up_nic_netdev;
     char *up_usb_drive;

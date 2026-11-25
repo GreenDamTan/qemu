@@ -623,6 +623,29 @@ static uint32_t ts_eff_nn(USB4TunnelSlot *ts);
  * covers subordinate buses (pci_bus_access_gated()); the switch's
  * windows nest inside the tunnel bridge's, which the gate disables.
  */
+static bool ts_create_dock_namespace(USB4TunnelSlot *ts, DeviceState *nvme,
+                                     const char *drive, bool hotplugged,
+                                     Error **errp);
+
+static bool ts_set_nvme_identity(USB4TunnelSlot *ts, DeviceState *nvme,
+                                 const char *serial, Error **errp)
+{
+    Object *obj = OBJECT(nvme);
+
+    return object_property_set_str(obj, "serial",
+                                   serial && *serial ? serial : "USB4EMU0001",
+                                   errp) &&
+           (!ts->up_nvme_model ||
+            object_property_set_str(obj, "model", ts->up_nvme_model, errp)) &&
+           (!ts->up_nvme_firmware ||
+            object_property_set_str(obj, "firmware-version",
+                                    ts->up_nvme_firmware, errp)) &&
+           (ts->up_nvme_use_intel_id == ON_OFF_AUTO_AUTO ||
+            object_property_set_bool(obj, "use-intel-id",
+                                     ts->up_nvme_use_intel_id == ON_OFF_AUTO_ON,
+                                     errp));
+}
+
 static bool ts_build_switch(USB4TunnelSlot *ts, DeviceState *up,
                             const char *pfx, const char *drive,
                             const char *serial, bool cold, Error **errp)
@@ -670,12 +693,10 @@ static bool ts_build_switch(USB4TunnelSlot *ts, DeviceState *up,
             return false;
         }
         if (i == 0) {
-            ok = (!drive || !*drive ||
+            ok = (ts->up_dock_nvme_hotplug || !drive || !*drive ||
                   object_property_set_str(OBJECT(ep), "drive", drive,
                                           errp)) &&
-                 object_property_set_str(OBJECT(ep), "serial",
-                                         serial && *serial ? serial :
-                                         "USB4EMU0001", errp);
+                 ts_set_nvme_identity(ts, ep, serial, errp);
         } else if (i == 1) {
             /* No option ROM: nothing boots from the dock's NIC. */
             ok = object_property_set_str(OBJECT(ep), "romfile", "", errp) &&
@@ -699,6 +720,10 @@ static bool ts_build_switch(USB4TunnelSlot *ts, DeviceState *up,
         }
         if (i == 0) {
             usb4_harness_attach(ts, PCI_DEVICE(ep));
+            if (ts->up_dock_nvme_hotplug && !ts->up_nvme_disconnected &&
+                !ts_create_dock_namespace(ts, ep, drive, !cold, errp)) {
+                return false;
+            }
         }
         if (i == 2) {
             xhci = ep;
@@ -838,16 +863,30 @@ char *usb4_tunnel_slot_identity(USB4TunnelSlot *ts)
     const char *drive = ts_eff_drive(ts);
     const char *serial = ts_eff_serial(ts);
     const char *ns = ts_eff_namespaces(ts);
+    g_autofree char *base = NULL;
 
-    return g_strdup_printf("dev=%s;drive=%s;serial=%s;ns=%s;nn=%u;dock=%d;"
-                           "asm2464=%d;nic=%s;usb=%s;ndfp=%u",
-                           ts->up_dev_path ? ts->up_dev_path : "",
-                           drive ? drive : "", serial ? serial : "",
-                           ns ? ns : "", ts_eff_nn(ts), ts->up_dock,
-                           ts->up_asm2464,
-                           ts->up_nic_netdev ? ts->up_nic_netdev : "",
-                           ts->up_usb_drive ? ts->up_usb_drive : "",
-                           ts->up_ndfp);
+    if (ts->up_dock_nvme_hotplug && ts->up_nvme_disconnected) {
+        drive = NULL;
+    }
+    base = g_strdup_printf(
+        "dev=%s;drive=%s;serial=%s;ns=%s;nn=%u;dock=%d;"
+        "asm2464=%d;nic=%s;usb=%s;ndfp=%u",
+        ts->up_dev_path ? ts->up_dev_path : "",
+        drive ? drive : "", serial ? serial : "",
+        ns ? ns : "", ts_eff_nn(ts), ts->up_dock, ts->up_asm2464,
+        ts->up_nic_netdev ? ts->up_nic_netdev : "",
+        ts->up_usb_drive ? ts->up_usb_drive : "", ts->up_ndfp);
+
+    if (ts->up_nvme_model || ts->up_nvme_firmware ||
+        ts->up_nvme_use_intel_id != ON_OFF_AUTO_AUTO) {
+        const char *model = ts->up_nvme_model ? ts->up_nvme_model : "";
+        const char *firmware = ts->up_nvme_firmware ? ts->up_nvme_firmware : "";
+
+        return g_strdup_printf("%s;model=%zu:%s;fw=%zu:%s;intel=%d", base,
+                               strlen(model), model, strlen(firmware), firmware,
+                               ts->up_nvme_use_intel_id);
+    }
+    return g_steal_pointer(&base);
 }
 
 /* A drive (BlockBackend name or node name) exists. */
@@ -938,7 +977,7 @@ static bool ts_ns_check(const char *spec, const char *ep_drive, uint32_t nn,
  * endpoint is removed (ts_ns_release()).
  */
 static bool ts_ns_create(USB4TunnelSlot *ts, const char *spec,
-                         DeviceState *dev, Error **errp)
+                         DeviceState *dev, bool hotplugged, Error **errp)
 {
     g_auto(GStrv) items = NULL;
     const char *bid = DEVICE(ts->bridge)->id;
@@ -966,7 +1005,7 @@ static bool ts_ns_create(USB4TunnelSlot *ts, const char *spec,
             object_unref(OBJECT(ns));
             return false;
         }
-        ns->hotplugged = false;
+        ns->hotplugged = hotplugged;
         if (!object_property_set_str(OBJECT(ns), "drive", kv[1], errp) ||
             !object_property_set_uint(OBJECT(ns), "nsid", nsid, errp)) {
             ts_drop_dev(ns);
@@ -982,6 +1021,15 @@ static bool ts_ns_create(USB4TunnelSlot *ts, const char *spec,
         g_ptr_array_add(ts->ns_devs, ns);
     }
     return true;
+}
+
+static bool ts_create_dock_namespace(USB4TunnelSlot *ts, DeviceState *nvme,
+                                     const char *drive, bool hotplugged,
+                                     Error **errp)
+{
+    g_autofree char *spec = g_strdup_printf("1:%s", drive);
+
+    return ts_ns_create(ts, spec, nvme, hotplugged, errp);
 }
 
 /* A drive of the layout is still held by an old endpoint namespace. */
@@ -1067,7 +1115,7 @@ static TsInsertResult ts_insert(USB4TunnelSlot *ts, bool cold)
      * is announced, so wait for them to be free before inserting it (the
      * caller retries); a single NVMe simply fails its realize instead.
      */
-    if (sw && (ts_drive_busy(drive) ||
+    if (sw && ((!ts->up_nvme_disconnected && ts_drive_busy(drive)) ||
                (dock && ts_drive_busy(ts->up_usb_drive)))) {
         trace_usb4_tp_insert_failed(name, "dock drive still in use");
         ts->next_gen--;
@@ -1095,9 +1143,7 @@ static TsInsertResult ts_insert(USB4TunnelSlot *ts, bool cold)
     if (!sw &&
         ((drive && *drive &&
           !object_property_set_str(OBJECT(dev), "drive", drive, &err)) ||
-         !object_property_set_str(OBJECT(dev), "serial",
-                                  serial && *serial ? serial :
-                                  "USB4EMU0001", &err) ||
+         !ts_set_nvme_identity(ts, dev, serial, &err) ||
          (ts_eff_nn(ts) &&
           !object_property_set_uint(OBJECT(dev), "x-nn", ts_eff_nn(ts),
                                     &err)))) {
@@ -1124,7 +1170,7 @@ static TsInsertResult ts_insert(USB4TunnelSlot *ts, bool cold)
     }
     if (!sw) {
         usb4_harness_attach(ts, PCI_DEVICE(dev));
-        if (!ts_ns_create(ts, ns_spec, dev, &err)) {
+        if (!ts_ns_create(ts, ns_spec, dev, false, &err)) {
             /*
              * Validated, and still failed (e.g. the image does not suit
              * an nvme-ns). The endpoint is plugged: take it away again
@@ -1473,14 +1519,21 @@ static void ts_take_device(USB4TunnelSlot *ts, USB4Device *dev)
 {
     g_free(ts->up_drive);
     g_free(ts->up_serial);
+    g_free(ts->up_nvme_model);
+    g_free(ts->up_nvme_firmware);
     ts->up_drive = g_strdup(usb4_device_nvme_drive(dev));
     ts->up_serial = g_strdup(usb4_device_nvme_serial(dev));
+    ts->up_nvme_model = g_strdup(usb4_device_nvme_model(dev));
+    ts->up_nvme_firmware = g_strdup(usb4_device_nvme_firmware(dev));
+    ts->up_nvme_use_intel_id = usb4_device_nvme_use_intel_id(dev);
     g_free(ts->up_namespaces);
     ts->up_namespaces = g_strdup(usb4_device_nvme_namespaces(dev));
     ts->up_nn = usb4_device_nvme_nn(dev);
     g_free(ts->up_nic_netdev);
     g_free(ts->up_usb_drive);
     ts->up_dock = usb4_device_dock(dev);
+    ts->up_dock_nvme_hotplug = usb4_device_dock_nvme_hotplug(dev);
+    ts->up_nvme_disconnected = usb4_device_nvme_disconnected(dev);
     /*
      * The ASM2464's PCIe switch needs a PCIe tunnel port; on the i440FX
      * tunnel bridge the NVMe sits directly behind the bridge as for any
@@ -1713,6 +1766,7 @@ bool usb4_tunnel_slot_realize(USB4TunnelSlot *ts, PCIDevice *bridge,
 
     ts->bridge = bridge;
     ts->ops = ops;
+    ts->up_nvme_use_intel_id = ON_OFF_AUTO_AUTO;
     /* The bridge's own layout: everything but the backends. */
     if (!ts_ns_check(ts->nvme_namespaces, ts->nvme_drive, ts->nvme_nn, false,
                      errp)) {
@@ -1794,6 +1848,8 @@ void usb4_tunnel_slot_unrealize(USB4TunnelSlot *ts)
     ts_ones_release(ts);
     g_free(ts->up_drive);
     g_free(ts->up_serial);
+    g_free(ts->up_nvme_model);
+    g_free(ts->up_nvme_firmware);
     g_free(ts->up_namespaces);
     g_free(ts->up_nic_netdev);
     g_free(ts->up_usb_drive);
@@ -1869,6 +1925,57 @@ void usb4_tunnel_port_power_domain(USB4TunnelPort *p, bool powered)
         return;
     }
     ts_tunnel_gate(ts, !powered);
+}
+
+bool usb4_tunnel_port_set_dock_nvme(USB4TunnelPort *p, USB4Device *dev,
+                                   bool disconnected, Error **errp)
+{
+    USB4TunnelSlot *ts = p ? ts_from_object(OBJECT(p)) : NULL;
+    g_autofree char *path = object_get_canonical_path(OBJECT(dev));
+    PCIDevice *downstream, *nvme;
+    Error *local_err = NULL;
+
+    if (!ts || !ts_alive(ts) || ts->ep_state != EP_LIVE ||
+        !ts->tunnel_up || !ts->up_dock_nvme_hotplug ||
+        !ts_builds_switch(ts) ||
+        g_strcmp0(path, ts->up_dev_path)) {
+        error_setg(errp, "The dock's PCIe tunnel is not ready");
+        return false;
+    }
+    downstream = pci_bridge_get_sec_bus(PCI_BRIDGE(ts->ep))->devices[0];
+    nvme = downstream ?
+           pci_bridge_get_sec_bus(PCI_BRIDGE(downstream))->devices[0] : NULL;
+    if (!nvme) {
+        error_setg(errp, "The dock's NVMe controller is not present");
+        return false;
+    }
+    if (!usb4_tunnel_slot_lifecycle_begin(ts)) {
+        error_setg(errp, "The dock is busy changing its PCIe tunnel");
+        return false;
+    }
+    if (disconnected && ts->ns_devs->len) {
+        DeviceState *ns = g_ptr_array_index(ts->ns_devs, 0);
+
+        if (ns->realized) {
+            qdev_unplug(ns, &local_err);
+        }
+        if (!local_err && ts_alive(ts) &&
+            g_ptr_array_remove_fast(ts->ns_devs, ns)) {
+            object_unref(OBJECT(ns));
+        }
+    } else if (!disconnected) {
+        ts_create_dock_namespace(ts, DEVICE(nvme), ts->up_drive, true,
+                                 &local_err);
+    }
+    if (!local_err) {
+        ts->up_nvme_disconnected = disconnected;
+    }
+    usb4_tunnel_slot_lifecycle_end(ts);
+    if (local_err) {
+        error_propagate(errp, local_err);
+        return false;
+    }
+    return true;
 }
 
 bool usb4_tunnel_port_power_cycling(USB4TunnelPort *p)

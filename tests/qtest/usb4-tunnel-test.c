@@ -9,6 +9,7 @@
 #include "qemu/osdep.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
+#include "qobject/qlist.h"
 
 #define TP_PATH "/machine/peripheral/tp0"
 #define TP_DEVFN (3 << 3)
@@ -1197,6 +1198,66 @@ static void dock_check_tree(QTestState *qts)
     }
 }
 
+static void assert_dock_namespace(QTestState *qts, bool present)
+{
+    /* The removed namespace can retain its backend until RCU finalization. */
+    for (int i = 0; i < 200; i++) {
+        g_autoptr(QDict) rsp = qtest_qmp(qts, "{'execute': 'query-block'}");
+        QList *blocks = qdict_get_qlist(rsp, "return");
+        const QListEntry *entry;
+        bool found = false;
+
+        QLIST_FOREACH_ENTRY(blocks, entry) {
+            QDict *block = qobject_to(QDict, qlist_entry_obj(entry));
+            QDict *inserted = qdict_get_qdict(block, "inserted");
+
+            if (inserted &&
+                !g_strcmp0(qdict_get_try_str(inserted, "node-name"),
+                           "disk0") &&
+                qdict_haskey(block, "qdev")) {
+                found = true;
+            }
+        }
+        if (found == present) {
+            return;
+        }
+        g_usleep(1000);
+    }
+    g_error("Dock NVMe namespace did not become %s",
+            present ? "attached" : "detached");
+}
+
+static void test_dock_nvme_connection(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine q35 "
+        "-blockdev driver=null-co,node-name=disk0,size=16777216 "
+        "-device usb4-tunnel-port,id=tp0,bus=pcie.0,addr=0x3,chassis=1 "
+        "-device usb4-host,id=u4,bus=pcie.0,addr=0x4,tunnel-port=tp0,"
+        "preos-cm=on "
+        "-device usb4-device,id=dock0,bus=u4.0,dock=on,drive=disk0,"
+        "x-dock-nvme-hotplug=on,x-nvme-disconnected=on");
+    g_autoptr(QDict) before = qtest_qmp(qts, "{'execute': 'query-pci'}");
+    g_autoptr(QDict) after = NULL;
+
+    assert_dock_namespace(qts, false);
+    for (int i = 0; i < 2; i++) {
+        qtest_qmp_assert_success(
+            qts, "{'execute': 'qom-set', 'arguments': "
+            "{'path': 'dock0', 'property': 'x-nvme-disconnected', "
+            "'value': false}}");
+        assert_dock_namespace(qts, true);
+        qtest_qmp_assert_success(
+            qts, "{'execute': 'qom-set', 'arguments': "
+            "{'path': 'dock0', 'property': 'x-nvme-disconnected', "
+            "'value': true}}");
+        assert_dock_namespace(qts, false);
+    }
+    after = qtest_qmp(qts, "{'execute': 'query-pci'}");
+    g_assert_true(qobject_is_equal(QOBJECT(before), QOBJECT(after)));
+    qtest_quit(qts);
+}
+
 static void test_dock(void)
 {
     g_autofree char *img = make_img();
@@ -2130,6 +2191,8 @@ int main(int argc, char **argv)
     qtest_add_func("/usb4-tunnel-bridge/disable-deferred",
                    test_bridge_disable_deferred);
     qtest_add_func("/usb4-tunnel-port/dock", test_dock);
+    qtest_add_func("/usb4-tunnel-port/dock-nvme-connection",
+                   test_dock_nvme_connection);
     qtest_add_func("/usb4-tunnel-port/window-all-ones",
                    test_window_all_ones);
     qtest_add_func("/usb4-tunnel-bridge/window-all-ones",
