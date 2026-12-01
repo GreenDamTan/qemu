@@ -38,6 +38,18 @@ static void usb_msd_storage_realize(USBDevice *dev, Error **errp)
         return;
     }
 
+    if (s->model) {
+        const char *c;
+
+        for (c = s->model; g_ascii_isprint(*c); c++) {
+            /* Find the first non-printable byte or the terminator. */
+        }
+        if (*c || c == s->model || c - s->model > 16) {
+            error_setg(errp, "model must be 1 to 16 printable ASCII characters");
+            return;
+        }
+    }
+
     /*
      * Hack alert: this pretends to be a block device, but it's really
      * a SCSI bus that can serve only a single device, which it
@@ -58,10 +70,16 @@ static void usb_msd_storage_realize(USBDevice *dev, Error **errp)
     scsi_bus_init(&s->bus, sizeof(s->bus), DEVICE(dev),
                  &usb_msd_scsi_info_storage);
     scsi_dev = scsi_bus_legacy_add_drive(&s->bus, blk, 0, !!s->removable,
-                                         &s->conf, dev->serial, errp);
+                                         &s->conf, dev->serial, s->model,
+                                         errp);
     blk_unref(blk);
     if (!scsi_dev) {
         return;
+    }
+    if (s->model) {
+        const USBDesc *desc = usb_device_get_usb_desc(dev);
+
+        usb_desc_set_string(dev, desc->id.iProduct, s->model);
     }
     usb_msd_handle_reset(dev);
     s->scsi_dev = scsi_dev;
@@ -71,6 +89,7 @@ static const Property msd_properties[] = {
     DEFINE_BLOCK_PROPERTIES(MSDState, conf),
     DEFINE_BLOCK_ERROR_PROPERTIES(MSDState, conf),
     DEFINE_PROP_BOOL("removable", MSDState, removable, false),
+    DEFINE_PROP_STRING("model", MSDState, model),
     DEFINE_PROP_BOOL("commandlog", MSDState, commandlog, false),
 };
 

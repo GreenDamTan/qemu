@@ -38,6 +38,7 @@ struct MSDState {
     /* usb-storage only */
     BlockConf conf;
     bool removable;
+    char *model;
     bool commandlog;
     SCSIDevice *scsi_dev;
     bool needs_reset;
