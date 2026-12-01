@@ -51,12 +51,25 @@ static void test_usb_storage_hotplug(void)
     qtest_qmp_device_del(qts, "usbdev0");
 }
 
+static void test_usb_storage_model(void)
+{
+    QTestState *qts = global_qtest;
+    g_autofree char *qtree = NULL;
+
+    qtest_qmp_device_add(qts, "usb-storage", "usbdev1",
+                        "{'drive': 'drive-model', 'model': 'Test USB Disk'}");
+    qtree = qtest_hmp(qts, "info qtree");
+    g_assert_nonnull(strstr(qtree, "product = \"Test USB Disk\""));
+    qtest_qmp_device_del(qts, "usbdev1");
+}
+
 int main(int argc, char **argv)
 {
     const char *arch = qtest_get_arch();
     const char *cmd = "-device piix3-usb-uhci,id=uhci,addr=1d.0"
                       " -drive id=drive0,if=none,file=null-co://,"
                       "file.read-zeroes=on,format=raw"
+                      " -blockdev driver=null-co,node-name=drive-model"
                       " -device usb-tablet,bus=uhci.0,port=1";
     int ret;
 
@@ -71,6 +84,7 @@ int main(int argc, char **argv)
     qtest_add_func("/uhci/pci/hotplug", test_uhci_hotplug);
     if (qtest_has_device("usb-storage")) {
         qtest_add_func("/uhci/pci/hotplug/usb-storage", test_usb_storage_hotplug);
+        qtest_add_func("/uhci/pci/hotplug/usb-storage-model", test_usb_storage_model);
     }
 
     if (strcmp(arch, "i386") == 0 || strcmp(arch, "x86_64") == 0) {
