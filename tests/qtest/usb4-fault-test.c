@@ -339,8 +339,6 @@ static unsigned rx_recv(T *t, uint32_t *w, unsigned *n)
     return pdf;
 }
 
-static void tx_frame(T *t, unsigned pdf, const uint32_t *w, unsigned n);
-
 /* Acknowledge a hot plug event (Spec 6.8, Table 6-12; usb4-tb3dev-test) */
 static void hp_ack(T *t, const uint32_t *w)
 {
