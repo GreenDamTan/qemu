@@ -36,6 +36,7 @@ typedef struct PCMachineState {
     PFlashCFI01 *flash[2];
     ISADevice *pcspk;
     DeviceState *iommu;
+    DeviceState *acpi_battery;
     BusState *idebus[MAX_IDE_BUS];
 
     /* Configuration options: */
