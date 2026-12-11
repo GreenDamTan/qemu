@@ -24,6 +24,7 @@
 #include "qapi/error.h"
 #include "qobject/qnum.h"
 #include "acpi-build.h"
+#include "acpi-battery.h"
 #include "acpi-common.h"
 #include "qemu/bitmap.h"
 #include "qemu/error-report.h"
@@ -880,6 +881,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
     dsdt = init_aml_allocator();
 
     build_dbg_aml(dsdt);
+    pc_acpi_battery_build_aml(dsdt, pcms->acpi_battery);
     if (i440fx) {
         sb_scope = aml_scope("_SB");
         dev = aml_device("PCI0");

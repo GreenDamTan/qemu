@@ -733,7 +733,11 @@ uint32_t acpi_gpe_ioport_readb(ACPIREGS *ar, uint32_t addr)
 void acpi_send_gpe_event(ACPIREGS *ar, qemu_irq irq,
                          AcpiEventStatusBits status)
 {
-    ar->gpe.sts[0] |= status;
+    unsigned int mask = status;
+
+    for (size_t i = 0; mask && i < ar->gpe.len / 2; i++, mask >>= 8) {
+        ar->gpe.sts[i] |= mask & 0xff;
+    }
     acpi_update_sci(ar, irq);
 }
 
@@ -743,9 +747,11 @@ void acpi_update_sci(ACPIREGS *regs, qemu_irq irq)
 
     pm1a_sts = acpi_pm1_evt_get_sts(regs);
 
-    sci_level = ((pm1a_sts &
-                  regs->pm1.evt.en & ACPI_BITMASK_PM1_COMMON_ENABLED) != 0) ||
-                ((regs->gpe.sts[0] & regs->gpe.en[0]) != 0);
+    sci_level = (pm1a_sts & regs->pm1.evt.en &
+                 ACPI_BITMASK_PM1_COMMON_ENABLED) != 0;
+    for (size_t i = 0; !sci_level && i < regs->gpe.len / 2; i++) {
+        sci_level = (regs->gpe.sts[i] & regs->gpe.en[i]) != 0;
+    }
 
     qemu_set_irq(irq, sci_level);
 
