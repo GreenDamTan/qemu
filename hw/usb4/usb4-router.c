@@ -539,6 +539,10 @@ bool usb4_port_link_up(USB4Port *p)
     USB4Port *q = p->partner;
     USB4Port *dfp;
 
+    if (p->peer) {
+        return p->peer_connected && !p->dpr && !p->link_hold &&
+               !p->usb_mode && !lane_disabled(p->lane[0]);
+    }
     if (!q || p->dpr || q->dpr || p->link_hold || q->link_hold ||
         p->usb_mode || q->usb_mode) {
         return false;
@@ -560,7 +564,8 @@ bool usb4_lane_up(USB4Adapter *a)
     if (a->lane == 0) {
         return true;
     }
-    return !lane_disabled(a) && !lane_disabled(p->partner->lane[1]);
+    return !lane_disabled(a) &&
+           (p->peer || !lane_disabled(p->partner->lane[1]));
 }
 
 unsigned usb4_lane_state(USB4Adapter *a)
@@ -825,10 +830,12 @@ static uint32_t rtr_read_dw(USB4Router *r, unsigned off)
 static void port_cs18(USB4Adapter *a, uint32_t *v)
 {
     USB4Port *p = a->port;
-    bool present = p->partner && !p->dpr && !p->partner->dpr;
+    bool present = !p->dpr && (p->peer_connected ||
+                               (p->partner && !p->partner->dpr));
     bool up = usb4_port_link_up(p);
     uint32_t rs3 = a->cs[USB4_ADP_CAP_PORT + 19] & 0x4;
-    bool tbt = present && p->partner->router->dialect == USB4_DIALECT_TB3;
+    bool tbt = present && p->partner &&
+               p->partner->router->dialect == USB4_DIALECT_TB3;
 
     /*
      * PORT_CS_18 (Table 8-13): Cable USB4 Version 10h, bonding enabled
@@ -1537,14 +1544,15 @@ void usb4_router_lane_bond(USB4Router *r, USB4Adapter *a)
      * Spec 4.1.2.3: both ports' lanes in CL0 with Target Link Width =
      * Symmetric (11b) on both adapters of both ports.
      */
-    ok = q && usb4_lane_up(p->lane[0]) && usb4_lane_up(p->lane[1]);
+    ok = (q || p->peer_connected) && usb4_lane_up(p->lane[0]) &&
+         usb4_lane_up(p->lane[1]);
     for (int l = 0; ok && l < 2; l++) {
         /* A tb3 partner keeps its lane capability at 0x36 */
-        USB4Adapter *ql = q->lane[l];
+        USB4Adapter *ql = q ? q->lane[l] : NULL;
 
         if (((p->lane[l]->cs[usb4_adapter_lane_cs1(p->lane[l])] >> 4) & 3) !=
             3 ||
-            ((ql->cs[usb4_adapter_lane_cs1(ql)] >> 4) & 3) != 3) {
+            (ql && ((ql->cs[usb4_adapter_lane_cs1(ql)] >> 4) & 3) != 3)) {
             ok = false;
         }
     }
@@ -1553,11 +1561,16 @@ void usb4_router_lane_bond(USB4Router *r, USB4Adapter *a)
                              "lanes not in CL0 or target width not x2");
         return;
     }
-    p->bonded = q->bonded = true;
+    p->bonded = true;
+    if (q) {
+        q->bonded = true;
+    } else {
+        usb4_peer_bond(p->peer);
+    }
     trace_usb4_lane_bond(rt_route(r), a->num, 1, "bonded x2");
     /* Lane 1 of the DFP reports a hot unplug (Spec 4.1.2.3). */
     usb4_fabric_port_changed(p);
-    if (q->router->dialect == USB4_DIALECT_TB3) {
+    if (q && q->router->dialect == USB4_DIALECT_TB3) {
         usb4_router_tb3_bonded(q->router);
     }
 }

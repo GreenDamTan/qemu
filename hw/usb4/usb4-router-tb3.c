@@ -686,6 +686,16 @@ static uint32_t lane_read(USB4Adapter *a, unsigned off, uint32_t v)
 {
     bool up = usb4_lane_up(a);
 
+    /* Firmware-managed peers do not negotiate bonding through XDomain. */
+    if (a->port->peer_connected) {
+        if (off == TB3_ADP_LANE_CS1 - 1) {
+            return (v & ~(0x3fu << 20)) | (1u << 20);
+        }
+        if (off == TB3_ADP_LANE_CS1) {
+            return up ? 0x0814001c : 0x1c14001c;
+        }
+    }
+
     if (usb4_router_tb3_sw_cm(a->port->router)) {
         /*
          * Software CM (observed on the Framework 13): the link comes up

@@ -19,9 +19,7 @@
  *  - the usb4 bus that device routers (usb4-device) plug into.
  *
  * Ring 0 carries control packets between the guest connection manager and
- * the fabric (usb4-fabric.c). Other rings can be programmed but carry no
- * traffic: TX descriptors on them are consumed and completed, and nothing
- * is ever received on them.
+ * the fabric (usb4-fabric.c). Other rings use inter-domain DMA paths.
  */
 
 #include "qemu/osdep.h"
@@ -316,8 +314,6 @@ typedef struct USB4Ring {
     uint32_t pdf_masks;   /* RX PDF Bit Masks */
     bool busy;            /* re-entrancy guard for the ring walker */
     bool vacancy;         /* last evaluated Receive Ring Vacancy Status */
-    /* TX frame mode: bytes gathered so far for the current frame */
-    uint32_t frame_len;
 } USB4Ring;
 
 typedef struct USB4RxFrame {
@@ -758,7 +754,6 @@ static void usb4_host_ring_reset_indices(USB4Ring *r, const char *dir,
 {
     r->pi = 0;
     r->ci = 0;
-    r->frame_len = 0;
     trace_usb4_host_ring_index_reset(dir, n, why);
 }
 
@@ -895,6 +890,7 @@ static bool usb4_host_rx_post(USB4Host *s, unsigned n, uint8_t pdf,
     if (rs) {
         uint32_t wb = (wlen & DESC_LEN_MASK) |
                       ((uint32_t)(pdf & 0xf) << DESC_EOF_PDF_SHIFT) |
+                      ((uint32_t)(pdf >> 4) << DESC_SOF_PDF_SHIFT) |
                       DESC_DD | (bo ? DESC_BO : 0) | (ie ? DESC_IE : 0) |
                       (offset << DESC_OFFSET_SHIFT);
         uint32_t wb_le = cpu_to_le32(wb);
@@ -913,6 +909,14 @@ static bool usb4_host_rx_post(USB4Host *s, unsigned n, uint8_t pdf,
     }
     usb4_host_eval_vacancy(s, n);
     return true;
+}
+
+void usb4_host_peer_rx(USB4Host *h, unsigned ring, uint8_t pdf,
+                       const uint8_t *data, size_t len)
+{
+    if (ring && ring < h->paths && len <= USB4_HI_MAX_BUF) {
+        usb4_host_rx_post(h, ring, pdf, data, len);
+    }
 }
 
 static void usb4_host_rx_fifo_clear(USB4Host *s)
@@ -1011,8 +1015,7 @@ static void usb4_host_tx_frame_out(USB4Host *s, uint8_t pdf,
  * Walk TX ring @n from the Consumer Index to the Producer Index.
  * Ring 0 operates in Raw Mode only (Spec 12.1): one descriptor carries one
  * control packet whose PDF is the EOF PDF (Spec 12.3.2.2). Other rings
- * carry no traffic in this model; their descriptors are fetched, completed
- * and dropped, honouring Frame Mode boundaries only for tracing.
+ * forward the descriptor payload and SOF/EOF to the configured peer path.
  */
 static void usb4_host_tx_kick(USB4Host *s, unsigned n)
 {
@@ -1086,13 +1089,9 @@ static void usb4_host_tx_kick(USB4Host *s, unsigned n)
                                            "descriptor left pending");
                 break;
             }
-        } else if (!(r->ctrl & RING_CTRL_RAW)) {
-            r->frame_len += len;
-            if (eof) {
-                trace_usb4_host_ring_error("TX", n,
-                                           "frame dropped (no traffic)");
-                r->frame_len = 0;
-            }
+        } else if (pci_dma_read(pd, baddr + offset, s->txbuf, len) ==
+                   MEMTX_OK) {
+            usb4_fabric_peer_tx(s->fabric, n, (sof << 4) | eof, s->txbuf, len);
         }
 
         /*

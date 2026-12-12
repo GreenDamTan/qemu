@@ -257,7 +257,9 @@ static void port_link_changed(USB4Port *dfp, bool was_up, bool up)
     } else if (!was_up && up) {
         /* Lane Initialization: Gen 2/3 lanes come up unbonded (7.3). */
         dfp->bonded = false;
-        dfp->partner->bonded = false;
+        if (dfp->partner) {
+            dfp->partner->bonded = false;
+        }
         trace_usb4_link(usb4_router_topology(r), dfp->index, "up");
     }
 }
@@ -355,6 +357,35 @@ static bool path_entry(USB4Adapter *a, unsigned hop, uint32_t *dw0,
 #define PATH_CREDITS(dw0)  (((dw0) >> 17) & 0x7f)
 #define PATH_ISE(dw1)      (((dw1) >> 26) & 1)
 
+void usb4_fabric_peer_tx(USB4Fabric *f, unsigned ring, uint8_t pdf,
+                         const uint8_t *data, size_t len)
+{
+    USB4Adapter *out;
+    uint32_t e0, e1;
+
+    if (!f || !path_entry(&f->hr->adp[f->hr->upstream_adapter], ring,
+                          &e0, &e1) || PATH_OUT_HOP(e0) < 8) {
+        return;
+    }
+    out = usb4_router_adapter(f->hr, PATH_OUT_ADP(e0));
+    if (out && out->kind == USB4_ADP_LANE && out->port->peer &&
+        usb4_lane_up(out)) {
+        usb4_peer_send(out->port->peer, PATH_OUT_HOP(e0), pdf, data, len);
+    }
+}
+
+void usb4_fabric_peer_rx(USB4Port *p, unsigned hop, uint8_t pdf,
+                         const uint8_t *data, size_t len)
+{
+    uint32_t e0, e1;
+
+    if (hop >= 8 && path_entry(p->lane[0], hop, &e0, &e1) &&
+        PATH_OUT_ADP(e0) == p->router->upstream_adapter) {
+        usb4_host_peer_rx(p->router->fabric->host, PATH_OUT_HOP(e0),
+                          pdf, data, len);
+    }
+}
+
 /*
  * Follow one PCIe path (Guide 5.3.1, Table 5-2) or USB3 Gen X path
  * (Guide 5.5.1, Table 5-4) from the HopID 8 entry
@@ -395,7 +426,7 @@ const char *usb4_fabric_hop8_path_check(USB4Router *sr, USB4Adapter *src,
         if (hop < 8) {
             return "HopID below 8 on a link";
         }
-        if (!usb4_lane_up(out)) {
+        if (!usb4_lane_up(out) || !out->port->partner) {
             return "egress link down";
         }
         in = out->port->partner->lane[0];
@@ -747,6 +778,10 @@ static USB4Router *route_down(USB4Fabric *f, const USB4Req *q, bool *uninit)
             send_notification(r, USB4_ERR_LOCK, num, USB4_PG_NONE);
             return NULL;
         }
+        if (a->port->peer) {
+            send_notification(r, USB4_ERR_CONN, num, USB4_PG_NONE);
+            return NULL;
+        }
         r = a->port->partner->router;
     }
     trace_usb4_route_drop(q->route, "too deep");
@@ -986,6 +1021,10 @@ void usb4_fabric_tx_frame(USB4Fabric *f, uint8_t pdf,
 
     f->in_tx = true;
     switch (pdf) {
+    case USB4_PDF_XDOMAIN_REQ:
+    case USB4_PDF_XDOMAIN_RESP:
+        usb4_peer_control(f->hr, q.route, pdf, frame, len);
+        break;
     case USB4_PDF_READ:
         if (ndw != 3) {
             trace_usb4_route_drop(q.route, "read request length");
@@ -1079,7 +1118,9 @@ USB4Fabric *usb4_fabric_new(USB4Host *h, const USB4FabricConfig *cfg)
     } else {
         r = usb4_router_new(f, true, nports, NULL);
         if (r->adl) {
-            /* intel-adl: captured identity and DROM (usb4-router-adl.c) */
+            /* Keep the captured layout but distinguish peer domains. */
+            r->uuid = make_uuid(r->vendor_id, cfg->uuid.data,
+                                sizeof(cfg->uuid.data));
             f->cfg.num_usb4_ports = nports = r->nports;
         } else {
             if (r->asm4242) {
@@ -1298,7 +1339,7 @@ static bool attach_at(USB4Fabric *f, USB4Port *dfp, USB4Device *d,
     uint8_t seed[96];
     int n;
 
-    if (dfp->partner) {
+    if (dfp->partner || dfp->peer) {
         error_setg(errp, "usb4: USB4 port %u of router 0x%" PRIx64
                    " already has a device router", dfp->index,
                    pr->phys_route);
@@ -1516,7 +1557,8 @@ static USB4Router *cfg_route(USB4Fabric *f, uint64_t route, bool *uninit)
         }
         a = usb4_router_adapter(r, num);
         if (!a || a->kind != USB4_ADP_LANE || !a->port->dfp ||
-            !usb4_lane_up(a) || (a->port->lane[0]->cs[4] & (1u << 31))) {
+            !a->port->partner || !usb4_lane_up(a) ||
+            (a->port->lane[0]->cs[4] & (1u << 31))) {
             return NULL;
         }
         r = a->port->partner->router;

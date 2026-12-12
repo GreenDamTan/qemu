@@ -12,6 +12,7 @@ system_ss.add(when: 'CONFIG_USB4', if_true: files(
   'usb4-drom.c',       # USB4 DROM image builder
   'usb4-timer.c',      # QEMU timer glue for the fabric core
   'usb4-device.c',     # usb4-device QOM type on the usb4 bus
+  'usb4-peer.c',       # inter-domain cable endpoint
   'usb4-tunnel.c',     # tunnel evaluator
   'usb4-tunnel-slot.c',# tunnel access gate + endpoint lifecycle (shared)
   'usb4-tunnel-port.c',# gated pcie-root-port subclass (q35)

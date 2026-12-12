@@ -273,6 +273,10 @@ struct USB4Port {
     USB4Adapter *lane[2];
     bool dfp;                /* downstream facing port */
     USB4Port *partner;       /* port on the other side of the cable */
+    struct USB4Peer *peer;   /* reserved inter-domain cable endpoint */
+    bool peer_connected;
+    uint8_t peer_uuid[16];
+    uint8_t peer_route;
     bool dpr;                /* Downstream Port Reset asserted */
     bool link_cached;        /* DFP: link state last acted upon */
     bool bonded;
@@ -669,6 +673,14 @@ void usb4_fabric_hp_event(USB4Router *r, unsigned adapter, bool unplug);
 void usb4_fabric_hp_enumerated(USB4Router *r);
 void usb4_fabric_hp_timer(void *opaque);
 void usb4_fabric_port_changed(USB4Port *p);
+void usb4_peer_bond(struct USB4Peer *s);
+void usb4_icm_peer_event(USB4Port *p, bool connected);
+void usb4_peer_send(struct USB4Peer *s, unsigned hop, uint8_t pdf,
+                    const uint8_t *data, size_t len);
+void usb4_fabric_peer_rx(USB4Port *p, unsigned hop, uint8_t pdf,
+                         const uint8_t *data, size_t len);
+void usb4_peer_control(USB4Router *hr, uint64_t route, uint8_t pdf,
+                       const uint8_t *frame, size_t len);
 /*
  * Device router @r leaves (@on) or re-enters its USB4 link for USB mode.
  * @quiet: inside a fabric reset, before the host router reports its
