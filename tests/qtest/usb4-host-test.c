@@ -970,6 +970,50 @@ static void test_vacancy(void)
     t_stop(t);
 }
 
+#ifndef _WIN32
+static void wait_peer(QTestState *qts, bool connected)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+
+    while (qtest_qom_get_bool(qts, "/machine/peripheral/peer", "connected")
+           != connected) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(10000);
+    }
+}
+
+static void test_peer_hotplug(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("usb4-peer-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "cable", NULL);
+    const char *args = "-nodefaults -machine pc -device usb4-host,id=u4 "
+                       "-chardev socket,id=wire";
+    QTestState *a = qtest_initf("%s,path=%s,reconnect-ms=100", args, path);
+    QTestState *b;
+    QDict *reply;
+
+    qtest_qmp_device_add(a, "usb4-peer", "peer",
+                         "{'bus':'u4.0','port':2,'chardev':'wire'}");
+    wait_peer(a, false);
+    reply = qtest_qmp(a, "{'execute':'device_add','arguments':"
+                      "{'driver':'usb4-device','bus':'u4.0','port':2}}");
+    g_assert_true(qdict_haskey(reply, "error"));
+    qobject_unref(reply);
+    b = qtest_initf("%s,path=%s,server=on,wait=off", args, path);
+    qtest_qmp_device_add(b, "usb4-peer", "peer",
+                         "{'bus':'u4.0','port':1,'chardev':'wire'}");
+    wait_peer(a, true);
+    wait_peer(b, true);
+    qtest_quit(b);
+    wait_peer(a, false);
+    qtest_qmp_device_del(a, "peer");
+    qtest_qmp_device_add(a, "usb4-device", "dock", "{'bus':'u4.0','port':2}");
+    qtest_quit(a);
+    unlink(path);
+    rmdir(dir);
+}
+#endif
+
 static void test_hotplug(void)
 {
     QTestState *qts = qtest_init("-nodefaults -machine pc "
@@ -1406,6 +1450,9 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("/usb4-host/device-help", test_device_help);
+#ifndef _WIN32
+    qtest_add_func("/usb4-host/peer-hotplug", test_peer_hotplug);
+#endif
     qtest_add_func("/usb4-host/identity", test_identity);
     qtest_add_func("/usb4-host/identity-q35", test_identity_q35);
     qtest_add_func("/usb4-host/loopback", test_loopback);

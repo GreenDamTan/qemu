@@ -36,6 +36,8 @@ enum {
     ICM_CMD_DRIVER_READY = 0x03,
     ICM_CMD_APPROVE = 0x04,
     ICM_CMD_GET_ROUTE = 0x0a,
+    ICM_CMD_APPROVE_XDOMAIN = 0x10,
+    ICM_CMD_DISCONNECT_XDOMAIN = 0x11,
     ICM_CMD_BOOT_ACL = 0x18,
     ICM_EV_DEVICE_CONNECTED = 0x03,
     ICM_EV_DEVICE_DISCONNECTED = 0x04,
@@ -891,6 +893,101 @@ static void icm_announce_all(USB4ICM *icm)
     }
 }
 
+static void icm_peer_clear(USB4Port *p)
+{
+    USB4Router *r = p->router;
+    USB4Adapter *hi = &r->adp[r->upstream_adapter];
+    USB4Adapter *lane = p->lane[0];
+
+    for (unsigned i = 1; i <= hi->max_hop; i++) {
+        if (((hi->path[2 * i] >> 11) & 63) == lane->num) {
+            hi->path[2 * i] = 0;
+        }
+    }
+    for (unsigned i = 8; i <= lane->max_hop; i++) {
+        if (((lane->path[2 * i] >> 11) & 63) == hi->num) {
+            lane->path[2 * i] = 0;
+        }
+    }
+}
+
+/* Linux drivers/thunderbolt/tb_msgs.h: FR and TR XDomain events. */
+void usb4_icm_peer_event(USB4Port *p, bool connected)
+{
+    USB4ICM *icm = p->router->fabric->icm;
+    uint32_t dw[14] = { 0 };
+    unsigned link = p->lane[0]->num;
+    unsigned offset = !connected && icm_tr(icm) ? 3 : 2;
+
+    if (!connected) {
+        icm_peer_clear(p);
+    }
+    if (!icm->driver_ready || !p->peer_route) {
+        return;
+    }
+    dw[0] = icm_header(connected ? 6 : 7, 0);
+    if (offset == 3) {
+        dw[2] = link;
+    } else {
+        /* The parent switch of a direct XDomain link is the root. */
+        dw[1] = LINK_INFO(link, 0) << 16;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        dw[offset + i] = ldl_le_p(p->peer_uuid + i * 4);
+        if (connected) {
+            dw[6 + i] = ldl_le_p(icm->f->cfg.uuid.data + i * 4);
+        }
+    }
+    dw[11] = link;
+    dw[13] = p->peer_route;
+    icm_send(icm, USB4_PDF_ICM_EVENT, dw, connected ? 14 : offset + 4);
+}
+
+static void icm_peer_paths(USB4ICM *icm, uint32_t *dw, unsigned ndw)
+{
+    USB4Router *hr = icm->f->hr;
+    bool tr = icm_tr(icm);
+    bool remove = (dw[0] & 0xff) == ICM_CMD_DISCONNECT_XDOMAIN;
+    unsigned off = remove ? 4 : tr ? 3 : 2;
+    USB4Adapter *lane, *hi = &hr->adp[hr->upstream_adapter];
+
+    if ((remove && !tr) || ndw != off + (remove ? 4 : 6)) {
+        goto invalid;
+    }
+    lane = usb4_router_adapter(hr, tr ? dw[off - 1] : (dw[1] >> 16) & 7);
+    if (!lane || lane->kind != USB4_ADP_LANE || lane->lane ||
+        (!remove && !lane->port->peer_route) || (tr && dw[off - 2])) {
+        goto invalid;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        if (dw[off + i] != ldl_le_p(lane->port->peer_uuid + 4 * i)) {
+            goto invalid;
+        }
+    }
+    if (remove) {
+        /* Linux also tears down both stages after physical unplug. */
+        if (lane->port->peer_route) {
+            icm_peer_clear(lane->port);
+        }
+    } else {
+        unsigned tx = dw[off + 4] >> 16, rx = dw[off + 5] >> 16;
+        unsigned out = dw[off + 4] & 0xffff, in = dw[off + 5] & 0xffff;
+
+        if (!tx || !rx || tx > hi->max_hop || rx > hi->max_hop ||
+            in < 8 || in > lane->max_hop || out < 8 || out > 127) {
+            goto invalid;
+        }
+        hi->path[2 * tx] = (1u << 31) | (lane->num << 11) | out;
+        lane->path[2 * in] = (1u << 31) | (hi->num << 11) | rx;
+    }
+    dw[0] = icm_header(dw[0], 0);
+    icm_send(icm, USB4_PDF_ICM_RESP, dw, ndw);
+    return;
+
+invalid:
+    icm_reply_error(icm, dw, ndw);
+}
+
 static void icm_driver_ready(USB4ICM *icm)
 {
     uint32_t dw[ICM_TR_DR_WORDS] = { 0 };
@@ -938,6 +1035,9 @@ static void icm_driver_ready(USB4ICM *icm)
 
     /* R8, R12: then announce every attached router, in adapter order. */
     icm->driver_ready = true;
+    for (unsigned i = 0; i < icm->f->hr->nports; i++) {
+        usb4_icm_peer_event(&icm->f->hr->ports[i], true);
+    }
     /* R34: a save not followed by an S3 wakeup (s2idle) ends here */
     memset(icm->saved, 0, sizeof(icm->saved));
     for (unsigned p = 1; p <= USB4_MAX_PORTS; p++) {
@@ -1230,6 +1330,10 @@ void usb4_icm_tx_frame(USB4ICM *icm, const uint8_t *frame, size_t len)
     case ICM_CMD_APPROVE:
         icm_approve(icm, dw, ndw);
         break;
+    case ICM_CMD_APPROVE_XDOMAIN:
+    case ICM_CMD_DISCONNECT_XDOMAIN:
+        icm_peer_paths(icm, dw, ndw);
+        break;
     case ICM_CMD_BOOT_ACL:
         if (icm->cfg.boot_acl_slots) {
             icm_boot_acl(icm, dw, ndw);
@@ -1238,7 +1342,7 @@ void usb4_icm_tx_frame(USB4ICM *icm, const uint8_t *frame, size_t len)
         }
         break;
     default:
-        /* R15: 0x01, 0x05, 0x06, 0x10, 0x11, 0x20 and unknown codes */
+        /* Unimplemented firmware commands. */
         icm_reply_error(icm, dw, ndw);
         break;
     }
@@ -1305,8 +1409,16 @@ bool usb4_icm_mailbox(USB4ICM *icm, uint8_t cmd, uint32_t data)
         }
         break;
     case ICM_MBOX_ALLOW_ALL:
+        break;
     case ICM_MBOX_DISCONNECT_PA:
     case ICM_MBOX_DISCONNECT_PB:
+        if (cmd - ICM_MBOX_DISCONNECT_PA < icm->f->hr->nports) {
+            USB4Port *p = &icm->f->hr->ports[cmd - ICM_MBOX_DISCONNECT_PA];
+
+            if (p->peer) {
+                icm_peer_clear(p);
+            }
+        }
         break;
     default:
         ok = false;

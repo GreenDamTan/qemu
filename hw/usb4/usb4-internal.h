@@ -147,6 +147,7 @@ enum {
 
 /* Max control packet payload incl. header and CRC (Spec 6.4). */
 #define USB4_CTL_MAX_FRAME 256
+#define USB4_PEER_MAX_DATA 4096
 
 /* CRC32C (Castagnoli) as used by control packets, Spec 6.4.1.x. */
 uint32_t usb4_crc32c(const uint8_t *data, size_t len);
@@ -166,6 +167,10 @@ size_t usb4_ctl_frame_seal(uint8_t *frame, size_t len);
 
 typedef struct USB4Host USB4Host;     /* the PCI function (usb4-host.c) */
 typedef struct USB4Fabric USB4Fabric; /* router tree (usb4-fabric.c) */
+void usb4_fabric_peer_tx(USB4Fabric *f, unsigned ring, uint8_t pdf,
+                         const uint8_t *data, size_t len);
+void usb4_host_peer_rx(USB4Host *h, unsigned ring, uint8_t pdf,
+                       const uint8_t *data, size_t len);
 typedef struct USB4Device USB4Device; /* a device router (usb4-device.c) */
 typedef struct USB4TunnelPort USB4TunnelPort; /* usb4-tunnel-port.c */
 
