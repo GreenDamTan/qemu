@@ -1071,9 +1071,12 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
                             0x0000, root_bus_limit + 1));
     aml_append(crs, aml_io(AML_DECODE16, 0x0CF8, 0x0CF8, 0x01, 0x08));
 
-    if (pcms->fygo_gpio_page) {
-        crs_range_insert(crs_range_set.mem_ranges, pcms->fygo_gpio_page,
-                         pcms->fygo_gpio_page + 4095);
+    for (size_t idx = 0; idx < ARRAY_SIZE(pcms->fygo_gpio_page); idx++) {
+        uint32_t page = pcms->fygo_gpio_page[idx];
+
+        if (page) {
+            crs_range_insert(crs_range_set.mem_ranges, page, page + 4095);
+        }
     }
     if (pcms->fygo_sio || pcms->fygo_hwm || pcms->fygo_pm1) {
         CrsRangeSet low_io;

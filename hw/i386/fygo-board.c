@@ -14,8 +14,13 @@ void fygo_board_properties(PCMachineState *pcms)
 {
     Object *obj = OBJECT(pcms);
 
-    object_property_add_uint32_ptr(obj, "fygo-gpio-page",
-                                   &pcms->fygo_gpio_page, OBJ_PROP_FLAG_READWRITE);
+    for (size_t i = 0; i < ARRAY_SIZE(pcms->fygo_gpio_page); i++) {
+        g_autofree char *name = i ? g_strdup_printf("fygo-gpio-page%zu", i)
+                                  : g_strdup("fygo-gpio-page");
+
+        object_property_add_uint32_ptr(obj, name, &pcms->fygo_gpio_page[i],
+                                       OBJ_PROP_FLAG_READWRITE);
+    }
     object_property_add_uint16_ptr(obj, "fygo-hwm",
                                    &pcms->fygo_hwm, OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint16_ptr(obj, "fygo-sio",
@@ -29,12 +34,17 @@ void fygo_board_finalize_resources(PCMachineState *pcms)
     Object *pm;
     MemoryRegion *evt;
 
-    if (pcms->fygo_gpio_page) {
-        if (pcms->fygo_gpio_page & 4095) {
+    for (size_t i = 0; i < ARRAY_SIZE(pcms->fygo_gpio_page); i++) {
+        uint32_t page = pcms->fygo_gpio_page[i];
+
+        if (!page) {
+            continue;
+        }
+        if (page & 4095) {
             error_report("fygo-gpio-page must be page aligned");
             exit(EXIT_FAILURE);
         }
-        e820_add_entry(pcms->fygo_gpio_page, 4096, E820_RESERVED);
+        e820_add_entry(page, 4096, E820_RESERVED);
     }
     if (!pcms->fygo_pm1) {
         return;
