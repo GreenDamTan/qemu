@@ -1,0 +1,141 @@
+/*
+ * Optional PC resource reservations for independently configured devices.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qemu/error-report.h"
+#include "hw/acpi/piix4.h"
+#include "hw/southbridge/ich9.h"
+#include "system/address-spaces.h"
+#include "e820_memory_layout.h"
+#include "fygo-board.h"
+
+#include "qapi/error.h"
+#include "qapi/visitor.h"
+#include "qobject/qdict.h"
+#include "qobject/qnum.h"
+#include "hw/rtc/mc146818rtc_regs.h"
+
+static ACPIREGS *fygo_pm_regs(void)
+{
+    Object *pm = object_resolve_type_unambiguous(TYPE_ICH9_LPC_DEVICE, NULL);
+
+    if (pm) {
+        return &ICH9_LPC_DEVICE(pm)->pm.acpi_regs;
+    }
+    pm = object_resolve_type_unambiguous(TYPE_PIIX4_PM, NULL);
+    return pm ? &PIIX4_PM(pm)->ar : NULL;
+}
+
+static QDict *fygo_alarm_component(uint8_t raw, bool binary, bool hour_12,
+                                 bool day)
+{
+    QDict *result = qdict_new();
+    bool wildcard = day ? !(raw & 0x3f) :
+                    (raw & RTC_ALARM_DONT_CARE) == RTC_ALARM_DONT_CARE;
+    unsigned encoded = day ? raw & 0x3f : hour_12 ? raw & 0x7f : raw;
+    unsigned value = binary ? encoded : (encoded >> 4) * 10 + (encoded & 15);
+    unsigned min = day || hour_12 ? 1 : 0;
+    unsigned max = day ? 31 : hour_12 ? 12 : 59;
+    bool valid = wildcard || ((binary || ((encoded & 15) <= 9 &&
+                                          (encoded >> 4) <= 9)) &&
+                              value >= min && value <= max);
+
+    if (valid && !wildcard && hour_12) {
+        value = value % 12 + ((raw & 0x80) ? 12 : 0);
+    }
+    qdict_put_int(result, "raw", raw);
+    qdict_put_bool(result, "wildcard", wildcard);
+    qdict_put_bool(result, "valid", valid);
+    if (valid && !wildcard) {
+        qdict_put_int(result, "value", value);
+    }
+    return result;
+}
+
+static void fygo_get_rtc_alarm(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    ACPIREGS *regs = fygo_pm_regs();
+    MC146818RtcState *rtc;
+    uint8_t reg_b, hour;
+    bool binary, hour_24;
+    QDict *alarm, *hour_value;
+    QObject *result;
+
+    if (!X86_MACHINE(obj)->rtc) {
+        error_setg(errp, "RTC is not initialized");
+        return;
+    }
+    rtc = MC146818_RTC(X86_MACHINE(obj)->rtc);
+    reg_b = mc146818rtc_get_cmos_data(rtc, RTC_REG_B);
+    binary = reg_b & REG_B_DM;
+    hour_24 = reg_b & REG_B_24H;
+    hour = mc146818rtc_get_cmos_data(rtc, RTC_HOURS_ALARM);
+    alarm = qdict_new();
+    qdict_put_bool(alarm, "enabled", reg_b & REG_B_AIE);
+    qdict_put_bool(alarm, "pm1-enabled", regs && (regs->pm1.evt.en &
+                   ACPI_BITMASK_RT_CLOCK_ENABLE));
+    qdict_put_bool(alarm, "binary", binary);
+    qdict_put_bool(alarm, "hour-24", hour_24);
+    qdict_put(alarm, "day", fygo_alarm_component(
+                  mc146818rtc_get_cmos_data(rtc, RTC_REG_D), binary, false,
+                  true));
+    qdict_put(alarm, "second", fygo_alarm_component(
+                  mc146818rtc_get_cmos_data(rtc, RTC_SECONDS_ALARM), binary,
+                  false, false));
+    qdict_put(alarm, "minute", fygo_alarm_component(
+                  mc146818rtc_get_cmos_data(rtc, RTC_MINUTES_ALARM), binary,
+                  false, false));
+    hour_value = fygo_alarm_component(hour, binary, !hour_24, false);
+    if (hour_24 && qdict_haskey(hour_value, "value") &&
+        qdict_get_int(hour_value, "value") > 23) {
+        qdict_put_bool(hour_value, "valid", false);
+        qdict_del(hour_value, "value");
+    }
+    qdict_put(alarm, "hour", hour_value);
+    result = QOBJECT(alarm);
+    visit_type_any(v, name, &result, errp);
+    qobject_unref(result);
+}
+
+void fygo_board_properties(PCMachineState *pcms)
+{
+    Object *obj = OBJECT(pcms);
+
+    object_property_add(obj, "rtc-alarm", "any", fygo_get_rtc_alarm,
+                        NULL, NULL, NULL);
+    object_property_add_uint32_ptr(obj, "fygo-gpio-page",
+                                   &pcms->fygo_gpio_page, OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint16_ptr(obj, "fygo-hwm",
+                                   &pcms->fygo_hwm, OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint16_ptr(obj, "fygo-sio",
+                                   &pcms->fygo_sio, OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint16_ptr(obj, "fygo-pm1",
+                                   &pcms->fygo_pm1, OBJ_PROP_FLAG_READWRITE);
+}
+
+void fygo_board_finalize_resources(PCMachineState *pcms)
+{
+    ACPIREGS *regs;
+
+    if (pcms->fygo_gpio_page) {
+        if (pcms->fygo_gpio_page & 4095) {
+            error_report("fygo-gpio-page must be page aligned");
+            exit(EXIT_FAILURE);
+        }
+        e820_add_entry(pcms->fygo_gpio_page, 4096, E820_RESERVED);
+    }
+    if (!pcms->fygo_pm1) {
+        return;
+    }
+    regs = fygo_pm_regs();
+    if (!regs) {
+        error_report("fygo-pm1 requires ICH9 or PIIX4 PM");
+        exit(EXIT_FAILURE);
+    }
+    memory_region_init_alias(&pcms->fygo_pm1_alias, OBJECT(pcms), "fygo-pm1",
+                             &regs->pm1.evt.io, 0, 4);
+    memory_region_add_subregion(get_system_io(), pcms->fygo_pm1,
+                                &pcms->fygo_pm1_alias);
+}

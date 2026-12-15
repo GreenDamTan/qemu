@@ -53,6 +53,11 @@ typedef struct PCMachineState {
     bool default_bus_bypass_iommu;
     bool fd_bootchk;
     uint64_t max_fw_size;
+    uint32_t fygo_gpio_page;
+    uint16_t fygo_hwm;
+    uint16_t fygo_sio;
+    uint16_t fygo_pm1;
+    MemoryRegion fygo_pm1_alias;
 
     /* ACPI Memory hotplug IO base address */
     hwaddr memhp_io_base;
@@ -69,11 +74,6 @@ typedef struct PCMachineState {
 #define PC_MACHINE_I8042            "i8042"
 #define PC_MACHINE_MAX_FW_SIZE      "max-fw-size"
 #define PC_MACHINE_SMBIOS_EP        "smbios-entry-point-type"
-
-typedef struct PCMachineIOReservation {
-    uint16_t base;
-    uint16_t length;
-} PCMachineIOReservation;
 
 /**
  * PCMachineClass:
@@ -95,11 +95,6 @@ struct PCMachineClass {
     /* Device configuration: */
     bool pci_enabled;
     const char *default_south_bridge;
-    bool adl_n_root_ports;
-    hwaddr fixed_mmio_base;
-    hwaddr fixed_mmio_size;
-    const PCMachineIOReservation *fixed_io_ranges;
-    size_t num_fixed_io_ranges;
 
     /* Compat options: */
 

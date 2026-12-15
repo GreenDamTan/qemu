@@ -116,7 +116,7 @@ config Q35
     select SMBIOS
     select FW_CFG_DMA
 
-config AZW_ME_PRO_6
+config FYGO_PC_DEVICES
     bool
     default y
     depends on Q35
