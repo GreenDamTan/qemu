@@ -10,4 +10,4 @@ qemu-system-x86_64 -machine pc-q35-11.0,sata=off,usb=off \
 
 未提供介质时 USB 接口空闲。模拟器不包含脚本、文件系统镜像或执行脚本的逻辑。
 PC 机型通过 fygo-sio、fygo-hwm 和 fygo-pm1 预留 I/O，通过 fygo-gpio-page
-预留一页 MMIO。地址与外部设备的参数必须一致。RTC 闹钟通过机器的 rtc-alarm 查询。
+及 fygo-gpio-page1 到 fygo-gpio-page63 分别预留各个 MMIO 页。地址与外部设备的参数必须一致。RTC 闹钟通过机器的 rtc-alarm 查询。
