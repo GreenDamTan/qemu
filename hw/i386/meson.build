@@ -29,6 +29,7 @@ i386_ss.add(when: 'CONFIG_ACPI', if_true: files('acpi-common.c'))
 i386_ss.add(when: 'CONFIG_PC', if_true: files(
   'x86-common.c',
   'pc.c',
+  'fygo-board.c',
   'pc_sysfw.c',
   'acpi-build.c',
   'port92.c'))

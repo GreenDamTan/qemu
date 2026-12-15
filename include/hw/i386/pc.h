@@ -52,6 +52,11 @@ typedef struct PCMachineState {
     bool default_bus_bypass_iommu;
     bool fd_bootchk;
     uint64_t max_fw_size;
+    uint32_t fygo_gpio_page;
+    uint16_t fygo_hwm;
+    uint16_t fygo_sio;
+    uint16_t fygo_pm1;
+    MemoryRegion fygo_pm1_alias;
 
     /* ACPI Memory hotplug IO base address */
     hwaddr memhp_io_base;
