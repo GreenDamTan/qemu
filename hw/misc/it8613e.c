@@ -9,10 +9,13 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/hardware-events.h"
 #include "qemu/bitops.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
+#include "qobject/qdict.h"
+#include "qobject/qlist.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/isa/isa.h"
 #include "migration/vmstate.h"
@@ -428,6 +431,10 @@ static void it8613e_sio_write(void *opaque, hwaddr addr, uint64_t val,
          */
         return;
     }
+    if (s->sio_ldn == IT8613E_LDN_PME && s->sio_index == 0xf4) {
+        hardware_sample(DEVICE(s)->id, "sio", 0x4f4,
+                        regs[s->sio_index], data, "guest");
+    }
     regs[s->sio_index] = data;
 }
 
@@ -468,7 +475,13 @@ static void it8613e_hwm_write(void *opaque, hwaddr addr, uint64_t val,
             break;
         }
         regs = it8613e_current_hwm_regs(s);
+        hardware_sample(DEVICE(s)->id, "hwm",
+                        (it8613e_current_bank(s) << 8) | s->hwm_index,
+                        regs[s->hwm_index], data, "guest");
         regs[s->hwm_index] = data;
+        if (regs != s->hwm_regs[0]) {
+            break;
+        }
         for (i = 1; i <= 4; i++) {
             if (s->fan_locked[i] &&
                 it8613e_is_fan_tach_reg(i, s->hwm_index)) {
@@ -540,6 +553,10 @@ static void it8613e_set_fan_rpm(Object *obj, Visitor *v, const char *name,
         return;
     }
 
+    if (DEVICE(s)->realized) {
+        hardware_sample(DEVICE(s)->id, "rpm", fan + 1,
+                        s->fan_rpm[fan], value, "external");
+    }
     s->fan_rpm[fan] = value;
     it8613e_set_fan_registers(s, fan, value);
 }
@@ -600,6 +617,10 @@ static void it8613e_set_temp_mc(Object *obj, Visitor *v, const char *name,
         return;
     }
 
+    if (DEVICE(s)->realized) {
+        hardware_sample(DEVICE(s)->id, "temperature", temp + 1,
+                        s->temp_mc[temp], value, "external");
+    }
     s->temp_mc[temp] = value;
     it8613e_set_temperature_register(s, temp);
 }
@@ -630,6 +651,10 @@ static void it8613e_set_in_mv(Object *obj, Visitor *v, const char *name,
         return;
     }
 
+    if (DEVICE(s)->realized) {
+        hardware_sample(DEVICE(s)->id, "voltage", vin,
+                        s->in_mv[vin], value, "external");
+    }
     s->in_mv[vin] = value;
     it8613e_set_voltage_register(s, vin);
 }
@@ -780,11 +805,49 @@ static const PropertyInfo it8613e_prop_int32 = {
     .realized_set_allowed = true,
 };
 
+/* Snapshot the register file without changing the guest's index or bank. */
+static void it8613e_snapshot(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    IT8613EState *s = IT8613E_SUPERIO(obj);
+    QDict *state = qdict_new();
+    QDict *inputs = qdict_new();
+    QList *banks = qlist_new();
+    QObject *result;
+
+    for (int i = 0; i < ARRAY_SIZE(s->hwm_regs); i++) {
+        char *buf = g_base64_encode(s->hwm_regs[i], sizeof(s->hwm_regs[i]));
+
+        qlist_append_str(banks, buf);
+        g_free(buf);
+    }
+    for (unsigned i = 1; i <= 4; i++) {
+        g_autofree char *key = g_strdup_printf("fan%u-rpm", i + 1);
+        qdict_put_int(inputs, key, s->fan_rpm[i]);
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        g_autofree char *key = g_strdup_printf("temp%u-mc", i + 1);
+        qdict_put_int(inputs, key, s->temp_mc[i]);
+    }
+    for (unsigned i = 0; i < IT8613E_NUM_INS; i++) {
+        g_autofree char *key = g_strdup_printf("in%u-mv", i);
+        qdict_put_int(inputs, key, s->in_mv[i]);
+    }
+    qdict_put(state, "inputs", inputs);
+    qdict_put(state, "banks", banks);
+    qdict_put_int(state, "pme-f4", s->sio_ldn_regs[IT8613E_LDN_PME][0xf4]);
+    result = QOBJECT(state);
+    visit_type_any(v, name, &result, errp);
+    qobject_unref(result);
+}
+
 static void it8613e_init(Object *obj)
 {
     IT8613EState *s = IT8613E_SUPERIO(obj);
     unsigned i;
 
+    object_property_add(obj, "hardware-state", "any", it8613e_snapshot,
+                        NULL, NULL, NULL);
     s->fan_rpm[1] = 1000;
     s->fan_rpm[2] = 1200;
     s->fan_rpm[3] = 900;

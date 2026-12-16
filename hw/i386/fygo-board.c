@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "hw/core/hardware-events.h"
 #include "qemu/error-report.h"
 #include "hw/acpi/piix4.h"
 #include "hw/southbridge/ich9.h"
@@ -103,6 +104,12 @@ void fygo_board_properties(PCMachineState *pcms)
 {
     Object *obj = OBJECT(pcms);
 
+    if (pcms->pcspk) {
+        object_property_add_alias(obj, "speaker-hz", OBJECT(pcms->pcspk),
+                                  "frequency");
+        object_property_add_alias(obj, "speaker-status", OBJECT(pcms->pcspk),
+                                  "speaker-status");
+    }
     object_property_add(obj, "rtc-alarm", "any", fygo_get_rtc_alarm,
                         NULL, NULL, NULL);
     for (size_t i = 0; i < ARRAY_SIZE(pcms->fygo_gpio_page); i++) {
@@ -135,6 +142,9 @@ void fygo_board_finalize_resources(PCMachineState *pcms)
             exit(EXIT_FAILURE);
         }
         e820_add_entry(page, 4096, E820_RESERVED);
+    }
+    if (pcms->fygo_pm1 || pcms->fygo_hwm || pcms->fygo_gpio_page[0]) {
+        hardware_events_enable();
     }
     if (!pcms->fygo_pm1) {
         return;

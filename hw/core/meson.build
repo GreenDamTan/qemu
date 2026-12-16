@@ -50,3 +50,5 @@ user_ss.add(files(
   'cpu-user.c',
   'qdev-user.c',
 ))
+
+system_ss.add(files('hardware-events.c'))

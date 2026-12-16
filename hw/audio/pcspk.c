@@ -23,6 +23,9 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/visitor.h"
+#include "qobject/qdict.h"
+#include "hw/core/hardware-events.h"
 #include "hw/isa/isa.h"
 #include "hw/audio/model.h"
 #include "qemu/audio.h"
@@ -56,6 +59,12 @@ struct PCSpkState {
     unsigned int samples;
     unsigned int play_pos;
     uint8_t data_on;
+    QEMUTimer *pitch_timer;
+    int64_t started_ms;
+    uint32_t active_hz;
+    uint32_t last_hz;
+    int64_t last_ms;
+    uint64_t completed;
     uint8_t dummy_refresh_clock;
 };
 
@@ -150,6 +159,74 @@ static uint64_t pcspk_io_read(void *opaque, hwaddr addr,
     return val;
 }
 
+static uint32_t speaker_hz(PCSpkState *s)
+{
+    PITChannelInfo ch;
+
+    if (!s->pit || !s->data_on) {
+        return 0;
+    }
+    pit_get_channel_info(s->pit, 2, &ch);
+    return ch.gate && ch.initial_count ? PIT_FREQ / ch.initial_count : 0;
+}
+
+static void speaker_get(Object *obj, Visitor *v, const char *name,
+                        void *opaque, Error **errp)
+{
+    uint32_t hz = speaker_hz(PC_SPEAKER(obj));
+
+    visit_type_uint32(v, name, &hz, errp);
+}
+
+static void speaker_status(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
+{
+    PCSpkState *s = PC_SPEAKER(obj);
+    QDict *state = qdict_new();
+    QObject *result = QOBJECT(state);
+
+    qdict_put_int(state, "value", speaker_hz(s));
+    qdict_put_int(state, "completed", s->completed);
+    if (s->completed) {
+        qdict_put_int(state, "last-hz", s->last_hz);
+        qdict_put_int(state, "last-ms", s->last_ms);
+    }
+    visit_type_any(v, name, &result, errp);
+    qobject_unref(result);
+}
+
+/*
+ * PIT channel 2 can change pitch without another write to port 0x61.
+ * KVM may handle those writes in the kernel. Sample only while a tone
+ * is active, and check once more before a guest stop closes the gate.
+ */
+static void speaker_sample_pitch(PCSpkState *s)
+{
+    uint32_t hz = speaker_hz(s);
+
+    if (hz && hz != s->active_hz) {
+        hardware_sample("speaker", "beep", 0, s->active_hz, hz, "guest");
+        s->active_hz = hz;
+    }
+}
+
+static void speaker_watch_pitch(PCSpkState *s)
+{
+    if (s->active_hz) {
+        timer_mod(s->pitch_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 5);
+    } else {
+        timer_del(s->pitch_timer);
+    }
+}
+
+static void speaker_pitch_tick(void *opaque)
+{
+    PCSpkState *s = opaque;
+
+    speaker_sample_pitch(s);
+    speaker_watch_pitch(s);
+}
+
 static void pcspk_io_write(void *opaque, hwaddr addr, uint64_t val,
                            unsigned size)
 {
@@ -158,8 +235,32 @@ static void pcspk_io_write(void *opaque, hwaddr addr, uint64_t val,
 
     trace_pcspk_io_write(s->iobase, val);
 
+    if (s->active_hz && (val & 3) != 3) {
+        speaker_sample_pitch(s);
+    }
     s->data_on = (val >> 1) & 1;
     pit_set_gate(s->pit, 2, gate);
+    if (hardware_events_active()) {
+        uint32_t old = s->active_hz;
+        uint32_t hz = speaker_hz(s);
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+
+        if (!old && hz) {
+            s->started_ms = now;
+        }
+        if (old != hz) {
+            s->active_hz = hz;
+            speaker_watch_pitch(s);
+            hardware_sample("speaker", "beep", 0, old, hz, "guest");
+        }
+        if (old && !hz) {
+            s->completed++;
+            s->last_hz = old;
+            s->last_ms = MAX(0, now - s->started_ms);
+            hardware_sample("speaker", "duration-ms", 0, 0,
+                            s->last_ms, "guest");
+        }
+    }
     if (s->voice) {
         if (gate) /* restart */
             s->play_pos = 0;
@@ -180,7 +281,17 @@ static void pcspk_initfn(Object *obj)
 {
     PCSpkState *s = PC_SPEAKER(obj);
 
+    s->pitch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, speaker_pitch_tick, s);
+    object_property_add(obj, "frequency", "uint32", speaker_get,
+                        NULL, NULL, NULL);
+    object_property_add(obj, "speaker-status", "any", speaker_status,
+                        NULL, NULL, NULL);
     memory_region_init_io(&s->ioport, OBJECT(s), &pcspk_io_ops, s, "pcspk", 1);
+}
+
+static void pcspk_finalize(Object *obj)
+{
+    timer_free(PC_SPEAKER(obj)->pitch_timer);
 }
 
 static void pcspk_realizefn(DeviceState *dev, Error **errp)
@@ -201,10 +312,44 @@ static void pcspk_realizefn(DeviceState *dev, Error **errp)
     }
 }
 
+/*
+ * A reset interrupts an observed tone. Only guest stops count as completed
+ * tones. Rebuild the process-local observation state after loading the PIT.
+ */
+static void pcspk_reset_hold(Object *obj, ResetType type)
+{
+    PCSpkState *s = PC_SPEAKER(obj);
+
+    timer_del(s->pitch_timer);
+    if (type != RESET_TYPE_SNAPSHOT_LOAD && s->active_hz) {
+        hardware_sample("speaker", "beep", 0, s->active_hz, 0, "system");
+        s->active_hz = 0;
+    }
+}
+
+static int pcspk_post_load(void *opaque, int version_id)
+{
+    PCSpkState *s = opaque;
+
+    if (hardware_events_active()) {
+        uint32_t hz = speaker_hz(s);
+
+        /* Even a silent snapshot can invalidate queued, completed tones. */
+        if (hz || s->active_hz || s->completed) {
+            hardware_sample("speaker", "beep", 0, s->active_hz, hz, "system");
+            s->active_hz = hz;
+            s->started_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+            speaker_watch_pitch(s);
+        }
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_spk = {
     .name = "pcspk",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = pcspk_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(data_on, PCSpkState),
         VMSTATE_UINT8(dummy_refresh_clock, PCSpkState),
@@ -221,8 +366,10 @@ static const Property pcspk_properties[] = {
 static void pcspk_class_initfn(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->realize = pcspk_realizefn;
+    rc->phases.hold = pcspk_reset_hold;
     set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
     dc->vmsd = &vmstate_spk;
     device_class_set_props(dc, pcspk_properties);
@@ -235,6 +382,7 @@ static const TypeInfo pcspk_info = {
     .parent         = TYPE_ISA_DEVICE,
     .instance_size  = sizeof(PCSpkState),
     .instance_init  = pcspk_initfn,
+    .instance_finalize = pcspk_finalize,
     .class_init     = pcspk_class_initfn,
 };
 
