@@ -29,6 +29,34 @@
 #include "qapi/qapi-commands-machine.h"
 
 #include "cpu-internal.h"
+#include "hw/i386/x86.h"
+
+bool x86_coretemp_enabled(void)
+{
+    return current_machine &&
+        object_dynamic_cast(OBJECT(current_machine), TYPE_X86_MACHINE) &&
+        X86_MACHINE(current_machine)->coretemp;
+}
+
+/* All cores and packages share one external temperature, in whole degrees. */
+bool x86_coretemp_read(X86CPU *cpu, uint32_t msr, uint64_t *value)
+{
+    X86MachineState *x86ms;
+    int delta;
+
+    if (!x86_coretemp_enabled()) {
+        return false;
+    }
+    if (msr == MSR_IA32_TEMPERATURE_TARGET) {
+        *value = X86_CORETEMP_TJMAX << 16;
+        return true;
+    }
+    x86ms = X86_MACHINE(current_machine);
+    delta = X86_CORETEMP_TJMAX - qatomic_read(&x86ms->cpu_temperature);
+    /* Reading valid, 1 degree resolution, distance below TjMax. */
+    *value = BIT(31) | BIT(27) | (delta << 16);
+    return true;
+}
 
 /* Return a QDict containing keys for all properties that can be included
  * in static expansion of CPU models. All properties set by x86_cpu_load_model()

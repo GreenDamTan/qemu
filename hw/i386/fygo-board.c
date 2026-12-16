@@ -13,6 +13,7 @@
 
 #include "qapi/error.h"
 #include "qapi/visitor.h"
+#include "cpu.h"
 #include "qobject/qdict.h"
 #include "qobject/qnum.h"
 #include "hw/rtc/mc146818rtc_regs.h"
@@ -74,6 +75,11 @@ static void fygo_get_rtc_alarm(Object *obj, Visitor *v, const char *name,
     hour_24 = reg_b & REG_B_24H;
     hour = mc146818rtc_get_cmos_data(rtc, RTC_HOURS_ALARM);
     alarm = qdict_new();
+    if (hardware_events_active()) {
+        g_autofree char *upper = g_base64_encode(rtc->cmos_data + 64, 64);
+
+        qdict_put_str(alarm, "extended-cmos", upper);
+    }
     qdict_put_bool(alarm, "enabled", reg_b & REG_B_AIE);
     qdict_put_bool(alarm, "pm1-enabled", regs && (regs->pm1.evt.en &
                    ACPI_BITMASK_RT_CLOCK_ENABLE));
@@ -100,10 +106,55 @@ static void fygo_get_rtc_alarm(Object *obj, Visitor *v, const char *name,
     qobject_unref(result);
 }
 
+static bool get_coretemp(Object *obj, Error **errp)
+{
+    return X86_MACHINE(obj)->coretemp;
+}
+
+static void set_coretemp(Object *obj, bool enabled, Error **errp)
+{
+    if (phase_check(PHASE_ACCEL_CREATED)) {
+        error_setg(errp, "coretemp must be configured before startup");
+        return;
+    }
+    X86_MACHINE(obj)->coretemp = enabled;
+}
+
+static void get_cpu_temperature(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    int32_t value = qatomic_read(&X86_MACHINE(obj)->cpu_temperature);
+
+    visit_type_int32(v, name, &value, errp);
+}
+
+static void set_cpu_temperature(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    X86MachineState *ms = X86_MACHINE(obj);
+    int32_t value;
+    int previous;
+
+    if (!visit_type_int32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < 0 || value > X86_CORETEMP_TJMAX) {
+        error_setg(errp, "CPU temperature must be between 0 and %d C",
+                   X86_CORETEMP_TJMAX);
+        return;
+    }
+    previous = qatomic_xchg(&ms->cpu_temperature, value);
+    if (value != previous) {
+        hardware_sample("cpu", "temperature", 0, previous, value, "external");
+    }
+}
+
 void fygo_board_properties(PCMachineState *pcms)
 {
     Object *obj = OBJECT(pcms);
 
+    X86_MACHINE(obj)->cpu_temperature = 40;
+    object_property_add_bool(obj, "coretemp", get_coretemp, set_coretemp);
     if (pcms->pcspk) {
         object_property_add_alias(obj, "speaker-hz", OBJECT(pcms->pcspk),
                                   "frequency");
@@ -131,6 +182,12 @@ void fygo_board_finalize_resources(PCMachineState *pcms)
 {
     ACPIREGS *regs;
 
+    if (X86_MACHINE(pcms)->coretemp) {
+        hardware_events_enable();
+        object_property_add(OBJECT(pcms), "cpu-temperature", "int",
+                            get_cpu_temperature, set_cpu_temperature,
+                            NULL, NULL);
+    }
     for (size_t i = 0; i < ARRAY_SIZE(pcms->fygo_gpio_page); i++) {
         uint64_t page = pcms->fygo_gpio_page[i];
 
