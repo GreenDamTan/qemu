@@ -142,7 +142,10 @@ static void xio3130_downstream_exitfn(PCIDevice *d)
 }
 
 static const Property xio3130_downstream_props[] = {
-    DEFINE_BOARD_PCI_IDENTITY(XIO3130Downstream),
+    DEFINE_PROP_UINT16("board-vendor", XIO3130Downstream, identity.vendor, 0),
+    DEFINE_PROP_UINT16("board-device", XIO3130Downstream, identity.device,
+                       UINT16_MAX),
+    DEFINE_PROP_UINT8("board-revision", XIO3130Downstream, identity.revision, 0),
     DEFINE_PROP_BIT(COMPAT_PROP_PCP, PCIDevice, cap_present,
                     QEMU_PCIE_SLTCAP_PCP_BITNR, true),
 };
