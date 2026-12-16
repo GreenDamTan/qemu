@@ -29,6 +29,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/hardware-events.h"
 #include "qemu/log.h"
 #include "cpu.h"
 #include "qapi/error.h"
@@ -463,6 +464,10 @@ static void ich9_lpc_pm_init(ICH9LPCState *lpc)
 static void ich9_apm_ctrl_changed(uint32_t val, void *arg)
 {
     ICH9LPCState *lpc = arg;
+
+    if (hardware_events_active()) {
+        hardware_sample("apm", "command", 0xb2, 0, val, "guest");
+    }
 
     /* ACPI specs 3.0, 4.7.2.5 */
     acpi_pm1_cnt_update(&lpc->pm.acpi_regs,

@@ -468,6 +468,13 @@ void helper_rdmsr(CPUX86State *env)
      case MSR_IA32_UCODE_REV:
         val = x86_cpu->ucode_rev;
         break;
+    case MSR_IA32_THERM_STATUS:
+    case MSR_IA32_PACKAGE_THERM_STATUS:
+    case MSR_IA32_TEMPERATURE_TARGET:
+        if (!x86_coretemp_read(x86_cpu, env->regs[R_ECX], &val)) {
+            val = 0;
+        }
+        break;
     case MSR_CORE_THREAD_COUNT: {
         val = cpu_x86_get_msr_core_thread_count(x86_cpu);
         break;

@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "ite-sio.h"
 #include "hw/core/hardware-events.h"
 #include "qemu/bitops.h"
 #include "qemu/module.h"
@@ -377,20 +378,11 @@ static uint64_t it8613e_sio_read(void *opaque, hwaddr addr, unsigned size)
 
 static void it8613e_sio_enter_step(IT8613EState *s, uint8_t val)
 {
-    static const uint8_t seq_2e[] = { 0x87, 0x01, 0x55, 0x55 };
-    static const uint8_t seq_4e[] = { 0x87, 0x01, 0x55, 0xaa };
-    const uint8_t *seq = s->sio_addr == 0x4e ? seq_4e : seq_2e;
-
-    if (val == seq[s->sio_enter_step]) {
-        s->sio_enter_step++;
-        if (s->sio_enter_step == 4) {
-            s->sio_unlocked = true;
-            s->sio_enter_step = 0;
-        }
-        return;
+    s->sio_enter_step = ite_sio_next_step(s->sio_addr, s->sio_enter_step, val);
+    if (s->sio_enter_step == 4) {
+        s->sio_unlocked = true;
+        s->sio_enter_step = 0;
     }
-
-    s->sio_enter_step = val == 0x87 ? 1 : 0;
 }
 
 static void it8613e_sio_write(void *opaque, hwaddr addr, uint64_t val,

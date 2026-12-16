@@ -32,6 +32,9 @@ struct GPIOState {
     uint32_t size;
     uint32_t gpio_mask;
     uint32_t write_mask;
+    uint32_t read_mask;
+    uint32_t w1c;
+    uint8_t pio;
     uint32_t default_value;
     uint32_t value;
     int64_t changed_ms;
@@ -63,7 +66,7 @@ static uint64_t gpio_read(void *opaque, hwaddr addr, unsigned size)
     GPIOState *s = opaque;
     uint64_t mask = (UINT64_C(1) << (size * 8)) - 1;
 
-    return (s->value >> (addr * 8)) & mask;
+    return ((s->value & s->read_mask) >> (addr * 8)) & mask;
 }
 
 static void gpio_write(void *opaque, hwaddr addr, uint64_t data,
@@ -77,7 +80,10 @@ static void gpio_write(void *opaque, hwaddr addr, uint64_t data,
     if (mask) {
         uint32_t old = s->value;
 
-        s->value = (s->value & ~mask) | ((data << shift) & mask);
+        uint32_t bits = data << shift;
+
+        s->value = (old & ~mask) | (bits & mask & ~s->w1c) |
+                   (old & mask & s->w1c & ~bits);
         hardware_sample(DEVICE(s)->id, "register", 0, old, s->value, "guest");
     }
 }
@@ -232,19 +238,35 @@ static void gpio_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    section = memory_region_find(get_system_memory(), s->addr, s->size);
-    if (section.mr) {
-        error_setg(errp, "GPIO range at 0x%" PRIx64
-                   " overlaps region '%s'", s->addr,
-                   memory_region_name(section.mr));
-        memory_region_unref(section.mr);
+    if (s->w1c & ~s->write_mask) {
+        error_setg(errp, "write-one-clear bits must be writable");
         return;
+    }
+    if (s->pio > 1 || (s->pio && s->addr > 0x10000 - s->size)) {
+        error_setg(errp, "I/O port outside 16-bit address space");
+        return;
+    }
+    for (unsigned i = 0; i < s->size; i++) {
+        MemoryRegion *space = s->pio ? get_system_io() : get_system_memory();
+
+        section = memory_region_find(space, s->addr + i, 1);
+        if (section.mr && section.mr != space) {
+            error_setg(errp, "GPIO range at 0x%" PRIx64
+                       " overlaps region '%s'", s->addr,
+                       memory_region_name(section.mr));
+            memory_region_unref(section.mr);
+            return;
+        }
+        if (section.mr) {
+            memory_region_unref(section.mr);
+        }
     }
 
     s->value = s->default_value;
     memory_region_init_io(&s->mmio, OBJECT(s), &gpio_ops, s,
                           TYPE_GPIO, s->size);
-    memory_region_add_subregion(get_system_memory(), s->addr, &s->mmio);
+    memory_region_add_subregion(s->pio ? get_system_io() : get_system_memory(),
+                                s->addr, &s->mmio);
     /* 无总线设备不在系统总线的复位树中。 */
     object_property_add(OBJECT(s), "level-ms", "int", gpio_age,
                         NULL, NULL, NULL);
@@ -259,7 +281,8 @@ static void gpio_unrealize(DeviceState *dev)
 
     timer_del(&s->timer);
     qemu_unregister_resettable(OBJECT(s));
-    memory_region_del_subregion(get_system_memory(), &s->mmio);
+    memory_region_del_subregion(s->pio ? get_system_io() : get_system_memory(),
+                                &s->mmio);
 }
 
 static void gpio_init(Object *obj)
@@ -284,14 +307,17 @@ static char *gpio_vmstate_id(VMStateIf *obj)
 
 static const VMStateDescription vmstate_gpio = {
     .name = TYPE_GPIO,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT64_EQUAL(addr, GPIOState, "addr differs"),
         VMSTATE_UINT32_EQUAL(size, GPIOState, "size differs"),
         VMSTATE_UINT32_EQUAL(gpio_mask, GPIOState, "gpio-mask differs"),
         VMSTATE_UINT32_EQUAL(write_mask, GPIOState, "write-mask differs"),
         VMSTATE_UINT32_EQUAL(default_value, GPIOState, "default differs"),
+        VMSTATE_UINT8_EQUAL(pio, GPIOState, "access differs"),
+        VMSTATE_UINT32_EQUAL(read_mask, GPIOState, "read mask differs"),
+        VMSTATE_UINT32_EQUAL(w1c, GPIOState, "clear mask differs"),
         VMSTATE_UINT32(value, GPIOState),
         VMSTATE_TIMER(timer, GPIOState),
         VMSTATE_END_OF_LIST()
@@ -302,6 +328,9 @@ static const Property gpio_properties[] = {
     DEFINE_PROP_UINT64("addr", GPIOState, addr, UINT64_MAX),
     DEFINE_PROP_UINT32("size", GPIOState, size, 4),
     DEFINE_PROP_UINT32("gpio-mask", GPIOState, gpio_mask, UINT32_MAX),
+    DEFINE_PROP_UINT8("pio", GPIOState, pio, false),
+    DEFINE_PROP_UINT32("read-mask", GPIOState, read_mask, UINT32_MAX),
+    DEFINE_PROP_UINT32("w1c", GPIOState, w1c, 0),
     DEFINE_PROP_UINT32("write-mask", GPIOState, write_mask, 0),
     DEFINE_PROP_UINT32("default", GPIOState, default_value, 0),
 };
