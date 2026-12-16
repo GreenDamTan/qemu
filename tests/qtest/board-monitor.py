@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run with python3 tests/qtest/board-monitor.py /path/to/qemu-system-x86_64."""
+import base64
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def run(binary, tmp, rtc_only=None):
+    path = str(tmp / 'monitor')
+    args = [binary, '-accel', 'qtest', '-display', 'none', '-nodefaults',
+            '-machine', 'q35,sata=off,fygo-hwm=2608,fygo-pm1=6144',
+            '-rtc', 'base=2026-01-30T12:00:00,clock=vm',
+            '-global', 'mc146818rtc.alarm-day-at-reg-d=on',
+            '-device', 'it8613e-superio,id=sio,hwm-addr=2608,pme-f4-default=128',
+            '-device', 'gpio,id=key,addr=0xfd6d0960,size=2,gpio-mask=2,default=2',
+            '-device', 'gpio,id=led,addr=0xfd6d0970,size=1,gpio-mask=0,write-mask=1',
+            '-device', 'pcie-ahci,id=ctl,ports=30',
+            '-device', 'ide-cd,bus=ctl.29,unit=0',
+            '-qtest', 'stdio', '-qtest-log', '/dev/null',
+            '-qmp', 'unix:' + path + ',server=on,wait=off']
+    if rtc_only:
+        args[args.index('-machine') + 1] = rtc_only
+        del args[args.index('-device'):args.index('-qtest')]
+    proc = subprocess.Popen(args, stdin=-1, stdout=-1, text=True)
+
+    def test(cmd):
+        print(cmd, file=proc.stdin, flush=True)
+        reply = proc.stdout.readline().split()
+        assert reply and reply[0] == 'OK', (cmd, reply)
+        if len(reply) > 1:
+            return int(reply[1], 0)
+
+    def reg(port, key, value=None):
+        test(f'outb {port} {key}')
+        if value is not None:
+            test(f'outb {port+1} {value}')
+        return test(f'inb {port+1}')
+
+    def qmp(command, **kw):
+        print(json.dumps(dict(execute=command, arguments=kw)), file=q, flush=True)
+        while True:
+            response = json.loads(q.readline())
+            if 'event' not in response:
+                return response['return']
+
+    def get(dev, key):
+        return qmp('qom-get', path='/machine/peripheral/' + dev, property=key)
+
+    def events(after=0, limit=100, **kw):
+        return qmp('query-hardware-events', after=after, limit=limit, **kw)
+
+    try:
+        test('inb 0x61')
+        sock = socket.socket(socket.AF_UNIX)
+        sock.connect(path)
+        q = sock.makefile('rw')
+        q.readline()
+        qmp('qmp_capabilities')
+        if rtc_only:
+            reg(112, 1, 0x25)
+            assert events(device='rtc')['items'][-1]['value'] == 0x25
+            qmp('quit')
+            assert proc.wait(timeout=5) == 0
+            return
+
+        speaker = dict(path='/machine', property='speaker-status')
+        assert qmp('qom-get', **speaker) == {'value': 0, 'completed': 0}
+        for divisor in (1193, 795, 795):
+            test('outb 0x43 0xb6')
+            test(f'outb 0x42 {divisor & 255}')
+            test(f'outb 0x42 {divisor >> 8}')
+            test('outb 0x61 3')
+            test('clock_step 50000000')
+        test('outb 0x61 0')
+        assert qmp('qom-get', **speaker) == {
+            'value': 0, 'completed': 1, 'last-hz': 1500, 'last-ms': 150}
+        tones = events(device='speaker', kind='beep')['items']
+        assert [(e['previous'], e['value']) for e in tones] == [
+            (0, 1000), (1000, 1500), (1500, 0)]
+        test('outw 0x1802 0x400')
+        test('outw 0x1802 0')
+        test('outw 0x1800 0x400')
+        writes = events(device='pm1')['items']
+        assert [(e['index'], e['value']) for e in writes] == [
+            (2, 1024), (2, 0), (0, 1024)]
+        assert writes[1]['previous'] == 1024
+        # Day 31 must not fire on day 30 at the same time.
+        for index, val in [(1, 2), (3, 0), (5, 0x12), (13, 0x31), (11, 0x22)]:
+            reg(112, index, val)
+        reg(112, 12)
+        test('clock_step 3000000000')
+        assert not reg(112, 12) & 32
+        test('clock_step 86400000000000')
+        assert reg(112, 12) & 32
+        reg(112, 13, 1)
+        test('clock_step 86400000000000')
+        assert reg(112, 12) & 32
+
+        qmp('qom-set', path='/machine/peripheral/sio', property='fan2-rpm', value=900)
+        assert reg(0xa35, 14) + 256 * reg(0xa35, 25) == 750
+        reg(0xa35, 6, 64)
+        reg(0xa35, 32, 67)
+        state = get('sio', 'hardware-state')
+        assert base64.b64decode(state['banks'][2])[32] == 67
+        assert test('inb 0xa36') == 67
+        for b in (135, 1, 85, 85):
+            test(f'outb 46 {b}')
+        reg(46, 7, 4)
+        reg(46, 244, 160)
+        assert get('sio', 'hardware-state')['pme-f4'] == 160
+        test('writeb 0xfd6d0970 255')
+        assert get('led', 'current-value') == 1
+        qmp('gpio', id='key', value=0, duration=1)
+        assert get('key', 'current-value') == 0
+        test('clock_step 1000000000')
+        assert get('key', 'current-value') == 2
+
+        for cmd in ('outb 67 182', 'outb 66 169', 'outb 66 4', 'outb 97 3',
+                    'clock_step 25000000', 'outb 97 0'):
+            test(cmd)
+        assert events(kind='duration-ms')['items'][-1]['value'] == 25
+        qmp('system_reset')
+        assert get('sio', 'hardware-state')['pme-f4'] == 128
+        assert get('sio', 'hardware-state')['inputs']['fan2-rpm'] == 900
+        assert len(events(kind='reset')['items']) >= 2
+        for i in range(4100):
+            test(f'writeb 0xfd6d0970 {i % 2}')
+        page = events(limit=2)
+        assert page['latest'] - page['oldest'] == 4095
+        assert events(page['cursor'], 1)['items'][0]['seq'] == page['cursor'] + 1
+        qmp('quit')
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory:
+        for mode in [None, 'q35', 'pc']:
+            run(sys.argv[1], Path(directory), mode)

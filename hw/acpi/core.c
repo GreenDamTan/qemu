@@ -21,6 +21,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/core/irq.h"
+#include "hw/core/hardware-events.h"
 #include "hw/acpi/acpi.h"
 #include "hw/acpi/acpi_dev_interface.h"
 #include "hw/nvram/fw_cfg.h"
@@ -454,10 +455,12 @@ static void acpi_pm_evt_write(void *opaque, hwaddr addr, uint64_t val,
     ACPIREGS *ar = opaque;
     switch (addr) {
     case 0:
+        hardware_sample("pm1", "pm1-sts", 0, ar->pm1.evt.sts, val, "guest");
         acpi_pm1_evt_write_sts(ar, val);
         ar->pm1.evt.update_sci(ar);
         break;
     case 2:
+        hardware_sample("pm1", "pm1-en", 2, ar->pm1.evt.en, val, "guest");
         acpi_pm1_evt_write_en(ar, val);
         ar->pm1.evt.update_sci(ar);
         break;
