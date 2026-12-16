@@ -116,7 +116,7 @@ void fygo_board_properties(PCMachineState *pcms)
         g_autofree char *name = i ? g_strdup_printf("fygo-gpio-page%zu", i)
                                   : g_strdup("fygo-gpio-page");
 
-        object_property_add_uint32_ptr(obj, name, &pcms->fygo_gpio_page[i],
+        object_property_add_uint64_ptr(obj, name, &pcms->fygo_gpio_page[i],
                                        OBJ_PROP_FLAG_READWRITE);
     }
     object_property_add_uint16_ptr(obj, "fygo-hwm",
@@ -132,7 +132,7 @@ void fygo_board_finalize_resources(PCMachineState *pcms)
     ACPIREGS *regs;
 
     for (size_t i = 0; i < ARRAY_SIZE(pcms->fygo_gpio_page); i++) {
-        uint32_t page = pcms->fygo_gpio_page[i];
+        uint64_t page = pcms->fygo_gpio_page[i];
 
         if (!page) {
             continue;

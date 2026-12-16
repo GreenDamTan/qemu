@@ -82,6 +82,9 @@ struct IT8613EState {
 
     MemoryRegion sio_io;
     MemoryRegion hwm_io;
+    MemoryRegion gpio_io;
+    uint16_t gpio_addr;
+    uint8_t gpio_data;
 
     uint8_t sio_index;
     uint8_t sio_ldn;
@@ -278,6 +281,7 @@ static void it8613e_reset_registers(IT8613EState *s)
     uint16_t hwm_base = s->hwm_addr & ~(IT8613E_HWM_EXTENT - 1);
 
     memset(s->sio_global_regs, 0, sizeof(s->sio_global_regs));
+    s->gpio_data = 0;
     memset(s->sio_ldn_regs, 0, sizeof(s->sio_ldn_regs));
     memset(s->hwm_regs, 0, sizeof(s->hwm_regs));
 
@@ -821,7 +825,7 @@ static void it8613e_snapshot(Object *obj, Visitor *v, const char *name,
         qlist_append_str(banks, buf);
         g_free(buf);
     }
-    for (unsigned i = 1; i <= 4; i++) {
+    for (unsigned i = 0; i <= 4; i++) {
         g_autofree char *key = g_strdup_printf("fan%u-rpm", i + 1);
         qdict_put_int(inputs, key, s->fan_rpm[i]);
     }
@@ -835,6 +839,7 @@ static void it8613e_snapshot(Object *obj, Visitor *v, const char *name,
     }
     qdict_put(state, "inputs", inputs);
     qdict_put(state, "banks", banks);
+    qdict_put_int(state, "gpio-data", s->gpio_data);
     qdict_put_int(state, "pme-f4", s->sio_ldn_regs[IT8613E_LDN_PME][0xf4]);
     result = QOBJECT(state);
     visit_type_any(v, name, &result, errp);
@@ -887,6 +892,31 @@ static void it8613e_reset(DeviceState *dev)
     it8613e_reset_registers(s);
 }
 
+static uint64_t gpio_data_read(void *opaque, hwaddr addr, unsigned size)
+{
+    IT8613EState *s = opaque;
+
+    return s->gpio_data;
+}
+
+static void gpio_data_write(void *opaque, hwaddr addr, uint64_t value,
+                            unsigned size)
+{
+    IT8613EState *s = opaque;
+
+    hardware_sample(DEVICE(s)->id, "gpio-data", s->gpio_addr,
+                    s->gpio_data, value, "guest");
+    s->gpio_data = value;
+}
+
+static const MemoryRegionOps gpio_data_ops = {
+    .read = gpio_data_read,
+    .write = gpio_data_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+};
+
 static void it8613e_realize(DeviceState *dev, Error **errp)
 {
     IT8613EState *s = IT8613E_SUPERIO(dev);
@@ -904,6 +934,11 @@ static void it8613e_realize(DeviceState *dev, Error **errp)
 
     it8613e_reset_registers(s);
 
+    if (s->gpio_addr) {
+        memory_region_init_io(&s->gpio_io, OBJECT(dev), &gpio_data_ops, s,
+                              "it8613e-gpio", 1);
+        isa_register_ioport(isa, &s->gpio_io, s->gpio_addr);
+    }
     memory_region_init_io(&s->sio_io, OBJECT(dev), &it8613e_sio_ops, s,
                           "it8613e-sio", 2);
     isa_register_ioport(isa, &s->sio_io, s->sio_addr);
@@ -914,11 +949,13 @@ static void it8613e_realize(DeviceState *dev, Error **errp)
 }
 
 static const Property it8613e_properties[] = {
+    DEFINE_PROP_UINT16("gpio-addr", IT8613EState, gpio_addr, 0),
     DEFINE_PROP_UINT32("sio-addr", IT8613EState, sio_addr,
                        IT8613E_DEFAULT_SIO_ADDR),
     DEFINE_PROP_UINT32("hwm-addr", IT8613EState, hwm_addr,
                        IT8613E_DEFAULT_HWM_ADDR),
     DEFINE_PROP_UINT8("pme-f4-default", IT8613EState, pme_f4_default, 0),
+    DEFINE_IT8613E_PROP_UINT32("fan1-rpm", IT8613E_PROP_FAN_RPM, 0, 0),
     DEFINE_IT8613E_PROP_UINT32("fan2", IT8613E_PROP_FAN_RPM, 1, 1000),
     DEFINE_IT8613E_PROP_UINT32("fan3", IT8613E_PROP_FAN_RPM, 2, 1200),
     DEFINE_IT8613E_PROP_UINT32("fan4", IT8613E_PROP_FAN_RPM, 3, 900),
@@ -967,9 +1004,10 @@ static const Property it8613e_properties[] = {
 
 static const VMStateDescription vmstate_it8613e = {
     .name = "it8613e-superio",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_V(gpio_data, IT8613EState, 2),
         VMSTATE_UINT8(sio_index, IT8613EState),
         VMSTATE_UINT8(sio_ldn, IT8613EState),
         VMSTATE_UINT8(sio_enter_step, IT8613EState),

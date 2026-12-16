@@ -6,6 +6,7 @@
 #include "hw/core/hotplug.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/pci/board-identity.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pcie.h"
@@ -20,6 +21,7 @@ struct PcieAHCIState {
     AHCIState ahci;
     IRQState irq;
     uint32_t ports;
+    BoardPCIIdentity identity;
 };
 
 static void pcie_ahci_update_irq(void *opaque, int irq_num, int level)
@@ -101,6 +103,7 @@ static void pcie_ahci_realize(PCIDevice *dev, Error **errp)
     }
     ret = msi_init(dev, 0x50, 1, true, false, NULL);
     assert(!ret || ret == -ENOTSUP);
+    board_pci_identity(dev, &s->identity);
     pci_config_set_prog_interface(dev->config, AHCI_PROGMODE_MAJOR_REV_1);
     dev->config[PCI_CACHE_LINE_SIZE] = 0x10;
     pci_config_set_interrupt_pin(dev->config, 1);
@@ -130,6 +133,7 @@ static void pcie_ahci_exit(PCIDevice *dev)
 }
 
 static const Property pcie_ahci_properties[] = {
+    DEFINE_BOARD_PCI_IDENTITY(PcieAHCIState),
     DEFINE_PROP_UINT32("ports", PcieAHCIState, ports, 4),
 };
 
