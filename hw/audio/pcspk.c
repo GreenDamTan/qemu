@@ -23,6 +23,9 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/visitor.h"
+#include "qobject/qdict.h"
+#include "hw/core/hardware-events.h"
 #include "hw/isa/isa.h"
 #include "hw/audio/model.h"
 #include "qemu/audio.h"
@@ -56,6 +59,11 @@ struct PCSpkState {
     unsigned int samples;
     unsigned int play_pos;
     uint8_t data_on;
+    int64_t started_ms;
+    uint32_t active_hz;
+    uint32_t last_hz;
+    int64_t last_ms;
+    uint64_t completed;
     uint8_t dummy_refresh_clock;
 };
 
@@ -150,16 +158,74 @@ static uint64_t pcspk_io_read(void *opaque, hwaddr addr,
     return val;
 }
 
+static uint32_t speaker_hz(PCSpkState *s)
+{
+    PITChannelInfo ch;
+
+    if (!s->pit || !s->data_on) {
+        return 0;
+    }
+    pit_get_channel_info(s->pit, 2, &ch);
+    return ch.gate && ch.initial_count ? PIT_FREQ / ch.initial_count : 0;
+}
+
+static void speaker_get(Object *obj, Visitor *v, const char *name,
+                        void *opaque, Error **errp)
+{
+    uint32_t hz = speaker_hz(PC_SPEAKER(obj));
+
+    visit_type_uint32(v, name, &hz, errp);
+}
+
+static void speaker_status(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
+{
+    PCSpkState *s = PC_SPEAKER(obj);
+    QDict *state = qdict_new();
+    QObject *result = QOBJECT(state);
+
+    qdict_put_int(state, "value", speaker_hz(s));
+    qdict_put_int(state, "completed", s->completed);
+    if (s->completed) {
+        qdict_put_int(state, "last-hz", s->last_hz);
+        qdict_put_int(state, "last-ms", s->last_ms);
+    }
+    visit_type_any(v, name, &result, errp);
+    qobject_unref(result);
+}
+
 static void pcspk_io_write(void *opaque, hwaddr addr, uint64_t val,
                            unsigned size)
 {
     PCSpkState *s = opaque;
     const int gate = val & 1;
 
+    /* The guest may have reprogrammed PIT channel 2 before this write. */
+    uint32_t old = s->active_hz;
+
     trace_pcspk_io_write(s->iobase, val);
 
     s->data_on = (val >> 1) & 1;
     pit_set_gate(s->pit, 2, gate);
+    if (hardware_events_active()) {
+        uint32_t hz = speaker_hz(s);
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+
+        if (!old && hz) {
+            s->started_ms = now;
+        }
+        if (old != hz) {
+            s->active_hz = hz;
+            hardware_sample("speaker", "beep", 0, old, hz, "guest");
+        }
+        if (old && !hz) {
+            s->completed++;
+            s->last_hz = old;
+            s->last_ms = MAX(0, now - s->started_ms);
+            hardware_sample("speaker", "duration-ms", 0, 0,
+                            s->last_ms, "guest");
+        }
+    }
     if (s->voice) {
         if (gate) /* restart */
             s->play_pos = 0;
@@ -180,6 +246,10 @@ static void pcspk_initfn(Object *obj)
 {
     PCSpkState *s = PC_SPEAKER(obj);
 
+    object_property_add(obj, "frequency", "uint32", speaker_get,
+                        NULL, NULL, NULL);
+    object_property_add(obj, "speaker-status", "any", speaker_status,
+                        NULL, NULL, NULL);
     memory_region_init_io(&s->ioport, OBJECT(s), &pcspk_io_ops, s, "pcspk", 1);
 }
 

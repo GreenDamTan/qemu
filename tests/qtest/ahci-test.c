@@ -1507,6 +1507,29 @@ static void test_reset_pending_callback(void)
     ahci_shutdown(ahci);
 }
 
+static void test_ncq_after_abort(void)
+{
+    AHCIQState *ahci = ahci_boot_and_enable(NULL);
+    uint8_t port = ahci_port_select(ahci);
+    AHCICommand *cmd = ahci_command_create(CMD_PACKET_ID);
+    uint64_t ptr = guest_alloc(&ahci->parent->alloc, AHCI_SECTOR_SIZE);
+    uint8_t buf[AHCI_SECTOR_SIZE];
+
+    /* IDENTIFY PACKET DEVICE is rejected by a normal ATA disk. */
+    ahci_command_set_buffer(cmd, ptr);
+    ahci_command_commit(ahci, cmd, port);
+    ahci_command_issue(ahci, cmd);
+    ASSERT_BIT_SET(ahci_px_rreg(ahci, port, AHCI_PX_IS), AHCI_PX_IS_TFES);
+    ahci_px_clr(ahci, port, AHCI_PX_CMD, AHCI_PX_CMD_ST);
+    ahci_px_wreg(ahci, port, AHCI_PX_IS, UINT32_MAX);
+    ahci_px_set(ahci, port, AHCI_PX_CMD, AHCI_PX_CMD_ST);
+    ahci_command_free(cmd);
+    guest_free(&ahci->parent->alloc, ptr);
+
+    ahci_io(ahci, port, READ_FPDMA_QUEUED, buf, sizeof(buf), 0);
+    ahci_shutdown(ahci);
+}
+
 static void test_ncq_simple(void)
 {
     AHCIQState *ahci;
@@ -2094,6 +2117,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ahci/reset/pending_callback", test_reset_pending_callback);
 
     qtest_add_func("/ahci/io/ncq/simple", test_ncq_simple);
+    qtest_add_func("/ahci/io/ncq/after-abort", test_ncq_after_abort);
     qtest_add_func("/ahci/migrate/ncq/simple", test_migrate_ncq);
     qtest_add_func("/ahci/io/ncq/retry", test_halted_ncq);
     qtest_add_func("/ahci/migrate/ncq/halted", test_migrate_halted_ncq);

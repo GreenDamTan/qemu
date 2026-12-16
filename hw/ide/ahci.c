@@ -1175,13 +1175,15 @@ static void process_ncq_command(AHCIState *s, int port, const uint8_t *cmd_fis,
      * (Once the NCQ command is COMPLETED, the device will send a SDB FIS with
      * the interrupt bit set, which will clear PxSACT and raise an interrupt.)
      */
-    ahci_clear_cmd_issue(ad, slot);
-
     /*
-     * In reality, for NCQ commands, PxCI is cleared after receiving a D2H FIS
-     * without the interrupt bit set, but since ahci_write_fis_d2h() can raise
-     * an IRQ on error, we need to call them in reverse order.
+     * Clear stale status before testing whether PxCI can be cleared. An
+     * aborted non-NCQ command (e.g. an unsupported SMART log read) raises
+     * TFES again on the next successful enqueue. Completion errors are
+     * reported separately by the Set Device Bits FIS.
      */
+    ad->port.ifs[0].status = READY_STAT | SEEK_STAT;
+    ad->port.ifs[0].error = 0;
+    ahci_clear_cmd_issue(ad, slot);
     ahci_write_fis_d2h(ad, false);
 
     ncq_tfs->used = 1;

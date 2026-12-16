@@ -601,6 +601,56 @@
             'dev-id': 'str', 'dev-qom-path': 'str' } }
 
 ##
+# @HardwareSample:
+#
+# @seq: Process-local sequence number.
+# @time: Virtual milliseconds.
+# @device: Device ID.
+# @kind: Signal name or register group.
+# @index: Channel or bank and register number.
+# @previous: Signal value before the operation.
+# @value: Sample value.
+# @source: Origin of the change.
+#
+# Since: 11.0
+##
+{ 'struct': 'HardwareSample',
+  'data': { 'seq': 'uint64', 'time': 'int', 'device': 'str',
+            'kind': 'str', 'index': 'uint32', 'previous': 'int',
+            'value': 'int', 'source': 'str' } }
+
+##
+# @HardwarePage:
+#
+# @oldest: First retained sequence.
+# @cursor: Last scanned sequence.
+# @latest: Last available sequence.
+# @items: Retained samples in ascending order.
+#
+# Since: 11.0
+##
+{ 'struct': 'HardwarePage',
+  'data': { 'oldest': 'uint64', 'cursor': 'uint64', 'latest': 'uint64',
+            'items': ['HardwareSample'] } }
+
+##
+# @query-hardware-events:
+#
+# @after: Exclusive sequence cursor.
+# @limit: Maximum samples, from 1 to 500.
+# @device: Optional device ID.
+# @kind: Optional signal filter.
+#
+# Returns: A page of recent hardware events.
+#
+# Since: 11.0
+##
+{ 'command': 'query-hardware-events',
+  'data': { 'after': 'uint64', 'limit': 'uint32',
+            '*device': 'str', '*kind': 'str' },
+  'returns': 'HardwarePage' }
+
+##
 # @gpio:
 #
 # 设置独立 gpio 设备的电平，可定时恢复默认值。
