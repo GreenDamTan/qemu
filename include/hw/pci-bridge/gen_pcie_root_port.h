@@ -13,6 +13,7 @@
 #define HW_PCI_BRIDGE_GEN_PCIE_ROOT_PORT_H
 
 #include "hw/pci/pcie_port.h"
+#include "hw/pci/board-identity.h"
 #include "qom/object.h"
 
 #define TYPE_GEN_PCIE_ROOT_PORT                "pcie-root-port"
@@ -25,6 +26,7 @@ struct GenPCIERootPort {
 
     /* additional resources to reserve */
     PCIResReserve res_reserve;
+    BoardPCIIdentity identity;
 };
 
 #endif

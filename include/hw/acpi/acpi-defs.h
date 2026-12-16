@@ -73,6 +73,7 @@ typedef struct AcpiFadtData {
     uint8_t  int_model;        /* INT_MODEL */
     uint8_t  acpi_enable_cmd;  /* ACPI_ENABLE */
     uint8_t  acpi_disable_cmd; /* ACPI_DISABLE */
+    uint8_t  rtc_day_alarm;    /* DAY_ALRM */
     uint8_t  rtc_century;      /* CENTURY */
     uint16_t plvl2_lat;        /* P_LVL2_LAT */
     uint16_t plvl3_lat;        /* P_LVL3_LAT */
