@@ -52,7 +52,7 @@ typedef struct PCMachineState {
     bool default_bus_bypass_iommu;
     bool fd_bootchk;
     uint64_t max_fw_size;
-    uint32_t fygo_gpio_page[64];
+    uint64_t fygo_gpio_page[64];
     uint16_t fygo_hwm;
     uint16_t fygo_sio;
     uint16_t fygo_pm1;

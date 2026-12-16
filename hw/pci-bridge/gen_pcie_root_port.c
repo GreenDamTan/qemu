@@ -13,6 +13,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "hw/pci/board-identity.h"
 #include "hw/pci/msix.h"
 #include "hw/pci/pcie_port.h"
 #include "hw/core/qdev-properties.h"
@@ -37,6 +38,7 @@ struct GenPCIERootPort {
 
     /* additional resources to reserve */
     PCIResReserve res_reserve;
+    BoardPCIIdentity identity;
 };
 
 static uint8_t gen_rp_aer_vector(const PCIDevice *d)
@@ -77,6 +79,8 @@ static void gen_rp_realize(DeviceState *dev, Error **errp)
         error_propagate(errp, local_err);
         return;
     }
+
+    board_pci_identity(d, &grp->identity);
 
     /*
      * reserving IO space led to worse issues in 6.1, when this hunk was
@@ -119,6 +123,7 @@ static const VMStateDescription vmstate_rp_dev = {
 };
 
 static const Property gen_rp_props[] = {
+    DEFINE_BOARD_PCI_IDENTITY(GenPCIERootPort),
     DEFINE_PROP_UINT32("bus-reserve", GenPCIERootPort,
                        res_reserve.bus, -1),
     DEFINE_PROP_SIZE("io-reserve", GenPCIERootPort,

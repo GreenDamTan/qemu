@@ -48,6 +48,7 @@
 #include "hw/acpi/erst.h"
 #include "hw/acpi/piix4.h"
 #include "system/tpm_backend.h"
+#include "hw/rtc/mc146818rtc.h"
 #include "hw/rtc/mc146818rtc_regs.h"
 #include "migration/vmstate.h"
 #include "hw/mem/memory-device.h"
@@ -161,6 +162,9 @@ static void init_common_fadt_data(MachineState *ms, Object *o,
             ((ms->smp.max_cpus > 8) ?
                         (1 << ACPI_FADT_F_FORCE_APIC_CLUSTER_MODEL) : 0),
         .int_model = 1 /* Multiple APIC */,
+        .rtc_day_alarm = x86ms->rtc &&
+                         MC146818_RTC(x86ms->rtc)->alarm_day_at_reg_d ?
+                         RTC_REG_D : 0,
         .rtc_century = RTC_CENTURY,
         .plvl2_lat = 0xfff /* C2 state not supported */,
         .plvl3_lat = 0xfff /* C3 state not supported */,
@@ -1071,11 +1075,16 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
                             0x0000, root_bus_limit + 1));
     aml_append(crs, aml_io(AML_DECODE16, 0x0CF8, 0x0CF8, 0x01, 0x08));
 
-    for (size_t idx = 0; idx < ARRAY_SIZE(pcms->fygo_gpio_page); idx++) {
-        uint32_t page = pcms->fygo_gpio_page[idx];
+    uint64_t mmio_end = range_upb(pci_hole);
 
-        if (page) {
-            crs_range_insert(crs_range_set.mem_ranges, page, page + 4095);
+    for (size_t idx = 0; idx < ARRAY_SIZE(pcms->fygo_gpio_page); idx++) {
+        uint64_t page = pcms->fygo_gpio_page[idx];
+
+        if (page > UINT32_MAX) {
+            crs_range_insert(crs_range_set.mem_64bit_ranges, page, page + 4095);
+        } else if (page) {
+            /* A PCI bridge needs a contiguous window covering all children. */
+            mmio_end = MIN(mmio_end, (page & ~0xfffffULL) - 1);
         }
     }
     if (pcms->fygo_sio || pcms->fygo_hwm || pcms->fygo_pm1) {
@@ -1133,7 +1142,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
 
     crs_replace_with_free_ranges(crs_range_set.mem_ranges,
                                  range_lob(pci_hole),
-                                 range_upb(pci_hole));
+                                 mmio_end);
     for (i = 0; i < crs_range_set.mem_ranges->len; i++) {
         entry = g_ptr_array_index(crs_range_set.mem_ranges, i);
         aml_append(crs,
