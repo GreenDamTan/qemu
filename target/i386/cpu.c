@@ -9928,6 +9928,11 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
      */
     x86_cpu_hyperv_realize(cpu);
 
+#ifndef CONFIG_USER_ONLY
+    if (x86_coretemp_enabled()) {
+        env->cpuid_min_level = MAX(env->cpuid_min_level, 6);
+    }
+#endif
     x86_cpu_expand_features(cpu, &local_err);
     if (local_err) {
         goto out;
@@ -9978,6 +9983,13 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
             goto out;
         }
     }
+
+#ifndef CONFIG_USER_ONLY
+    /* Emulated digital thermal sensor and package thermal status. */
+    if (x86_coretemp_enabled()) {
+        env->features[FEAT_6_EAX] |= BIT(0) | BIT(6);
+    }
+#endif
 
     /* On AMD CPUs, some CPUID[8000_0001].EDX bits must match the bits on
      * CPUID[1].EDX.

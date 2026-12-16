@@ -12,13 +12,15 @@ from pathlib import Path
 def run(binary, tmp, rtc_only=None):
     path = str(tmp / 'monitor')
     args = [binary, '-accel', 'qtest', '-display', 'none', '-nodefaults',
-            '-machine', 'q35,sata=off,fygo-hwm=2608,fygo-pm1=6144',
+            '-machine', 'q35,sata=off,fygo-hwm=2608,fygo-pm1=6144,coretemp=on',
             '-rtc', 'base=2026-01-30T12:00:00,clock=vm',
             '-global', 'mc146818rtc.alarm-day-at-reg-d=on',
             '-device', 'it8613e-superio,id=sio,hwm-addr=2608,pme-f4-default=128',
             '-device', 'gpio,id=key,addr=0xfd6d0960,size=2,gpio-mask=2,default=2',
             '-device', 'gpio,id=led,addr=0xfd6d0970,size=1,gpio-mask=0,write-mask=1',
             '-device', 'it5570,id=ec,sio-addr=78,mailbox=on',
+            '-device', 'gpio,id=pio,pio=1,addr=0x5100,size=2,gpio-mask=0,'
+                       'write-mask=65535,read-mask=4095,w1c=15,default=65535',
             '-device', 'pcie-ahci,id=ctl,ports=30',
             '-device', 'ide-cd,bus=ctl.29,unit=0',
             '-qtest', 'stdio', '-qtest-log', '/dev/null',
@@ -61,6 +63,10 @@ def run(binary, tmp, rtc_only=None):
         q = sock.makefile('rw')
         q.readline()
         qmp('qmp_capabilities')
+        sensor = dict(path='/machine', property='cpu-temperature')
+        props = qmp('qom-list', path='/machine')
+        present = any(p['name'] == sensor['property'] for p in props)
+        assert present == (not rtc_only)
         if rtc_only:
             reg(112, 1, 0x25)
             assert events(device='rtc')['items'][-1]['value'] == 0x25
@@ -68,6 +74,7 @@ def run(binary, tmp, rtc_only=None):
             assert proc.wait(timeout=5) == 0
             return
 
+        assert qmp('qom-get', **sensor) == 40
         speaker = dict(path='/machine', property='speaker-status')
         assert qmp('qom-get', **speaker) == {'value': 0, 'completed': 0}
         for divisor in (1193, 795, 795):
@@ -82,6 +89,21 @@ def run(binary, tmp, rtc_only=None):
         tones = events(device='speaker', kind='beep')['items']
         assert [(e['previous'], e['value']) for e in tones] == [
             (0, 1000), (1000, 1500), (1500, 0)]
+        qmp('qom-set', **sensor, value=73)
+        sample = events(device='cpu')['items'][-1]
+        assert (sample['kind'], sample['previous'], sample['value']) == (
+            'temperature', 40, 73)
+        test('outb 0x5100 0x43')
+        assert test('inw 0x5100') == 0xf4c
+        reg(112, 0x6e, 250)
+        reg(112, 0x6f, 0)
+        alarm = qmp('qom-get', path='/machine', property='rtc-alarm')
+        assert base64.b64decode(alarm['extended-cmos'])[46:48] == bytes([250, 0])
+        test('outb 178 126')
+        assert events(device='apm')['items'][-1]['value'] == 126
+        assert [(e['index'], e['value']) for e in events(kind='cmos')['items'][-2:]] == [
+            (0x6e, 250), (0x6f, 0)]
+
         # IT5570 D2EC and the firmware mailbox share EC memory.
         for key in (0x87, 1, 0x55, 0xaa):
             test(f'outb 78 {key}')
@@ -150,6 +172,7 @@ def run(binary, tmp, rtc_only=None):
             test(cmd)
         assert events(kind='duration-ms')['items'][-1]['value'] == 25
         qmp('system_reset')
+        assert qmp('qom-get', **sensor) == 73
         assert get('ec', 'fan2-rpm') == 1500
         assert base64.b64decode(get('ec', 'registers'))[0x1803] == 0
         assert get('sio', 'hardware-state')['pme-f4'] == 128

@@ -3558,12 +3558,31 @@ int kvm_arch_init(MachineState *ms, KVMState *s)
         }
     }
 
+    if (x86_coretemp_enabled() &&
+        !kvm_vm_check_extension(s, KVM_CAP_X86_USER_SPACE_MSR)) {
+        error_report("coretemp requires KVM userspace MSR support");
+        return -ENOTSUP;
+    }
     if (kvm_vm_check_extension(s, KVM_CAP_X86_USER_SPACE_MSR)) {
         ret = kvm_vm_enable_userspace_msr(s);
         if (ret < 0) {
             return ret;
         }
 
+        if (x86_coretemp_enabled()) {
+            static const uint32_t msrs[] = {
+                MSR_IA32_THERM_STATUS, MSR_IA32_PACKAGE_THERM_STATUS,
+                MSR_IA32_TEMPERATURE_TARGET,
+            };
+
+            for (size_t i = 0; i < ARRAY_SIZE(msrs); i++) {
+                ret = kvm_filter_msr(s, msrs[i], x86_coretemp_read, NULL);
+                if (ret < 0) {
+                    error_report("Cannot install coretemp MSR 0x%x", msrs[i]);
+                    return ret;
+                }
+            }
+        }
         if (s->msr_energy.enable == true) {
             ret = kvm_vm_enable_energy_msrs(s);
             if (ret < 0) {

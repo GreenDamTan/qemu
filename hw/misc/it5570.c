@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* IT5570 Super I/O, hwmon and firmware mailbox transports. */
 #include "qemu/osdep.h"
+#include "ite-sio.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
@@ -201,11 +202,9 @@ static uint64_t sio_read(void *opaque, hwaddr off, unsigned size)
 static void sio_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
 {
     IT5570State *s = opaque;
-    const uint8_t key[] = { 0x87, 1, 0x55, s->sio == 0x4e ? 0xaa : 0x55 };
 
-    if (s->key < ARRAY_SIZE(key)) {
-        s->key = !off && value == key[s->key] ? s->key + 1 :
-                 !off && value == 0x87;
+    if (s->key < 4) {
+        s->key = off ? 0 : ite_sio_next_step(s->sio, s->key, value);
     } else if (!off) {
         s->reg = value;
     } else if (s->reg == 2 && value == 2) {

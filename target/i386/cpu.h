@@ -452,6 +452,10 @@ typedef enum X86Seg {
 #define MSR_IA32_SMBASE                 0x9e
 #define MSR_SMI_COUNT                   0x34
 #define MSR_CORE_THREAD_COUNT           0x35
+#define MSR_IA32_THERM_STATUS           0x19c
+#define MSR_IA32_TEMPERATURE_TARGET     0x1a2
+#define MSR_IA32_PACKAGE_THERM_STATUS   0x1b1
+#define X86_CORETEMP_TJMAX              100
 #define MSR_MTRRcap                     0xfe
 #define MSR_MTRR_MEM_TYPE_WB            0x06
 #define MSR_MTRRcap_VCNT                8
@@ -2684,6 +2688,8 @@ static inline void cpu_x86_load_seg_cache_sipi(X86CPU *cpu,
 }
 
 uint64_t cpu_x86_get_msr_core_thread_count(X86CPU *cpu);
+bool x86_coretemp_enabled(void);
+bool x86_coretemp_read(X86CPU *cpu, uint32_t msr, uint64_t *value);
 
 int cpu_x86_get_descr_debug(CPUX86State *env, unsigned int selector,
                             target_ulong *base, unsigned int *limit,
