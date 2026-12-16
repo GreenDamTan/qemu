@@ -18,6 +18,7 @@ def run(binary, tmp, rtc_only=None):
             '-device', 'it8613e-superio,id=sio,hwm-addr=2608,pme-f4-default=128',
             '-device', 'gpio,id=key,addr=0xfd6d0960,size=2,gpio-mask=2,default=2',
             '-device', 'gpio,id=led,addr=0xfd6d0970,size=1,gpio-mask=0,write-mask=1',
+            '-device', 'it5570,id=ec,sio-addr=78,mailbox=on',
             '-device', 'pcie-ahci,id=ctl,ports=30',
             '-device', 'ide-cd,bus=ctl.29,unit=0',
             '-qtest', 'stdio', '-qtest-log', '/dev/null',
@@ -81,6 +82,31 @@ def run(binary, tmp, rtc_only=None):
         tones = events(device='speaker', kind='beep')['items']
         assert [(e['previous'], e['value']) for e in tones] == [
             (0, 1000), (1000, 1500), (1500, 0)]
+        # IT5570 D2EC and the firmware mailbox share EC memory.
+        for key in (0x87, 1, 0x55, 0xaa):
+            test(f'outb 78 {key}')
+        assert (reg(78, 32), reg(78, 33)) == (0x55, 0x70)
+
+        def ec_read(addr):
+            for index, value in [(0x11, addr >> 8), (0x10, addr & 255)]:
+                reg(78, 0x2e, index)
+                reg(78, 0x2f, value)
+            reg(78, 0x2e, 0x12)
+            return reg(78, 0x2f)
+
+        qmp('qom-set', path='/machine/peripheral/ec',
+            property='fan2-rpm', value=1500)
+        assert (ec_read(0x90f3) << 8 | ec_read(0x90f4)) == 1500
+        assert (ec_read(0x1821) << 8 | ec_read(0x1820)) == 1438
+        assert ec_read(0x1944) == 255
+        for key, value in [(6, 0x91), (7, 0x33), (8, 63)]:
+            reg(0x360, key, value)
+        test('outb 0x6c 2')
+        assert test('inb 0x68') == 0xfa
+        assert ec_read(0x1803) == 63
+        assert get('ec', 'fan2-rpm') == 1500
+        assert base64.b64decode(get('ec', 'registers'))[0x9133] == 63
+
         test('outw 0x1802 0x400')
         test('outw 0x1802 0')
         test('outw 0x1800 0x400')
@@ -124,6 +150,8 @@ def run(binary, tmp, rtc_only=None):
             test(cmd)
         assert events(kind='duration-ms')['items'][-1]['value'] == 25
         qmp('system_reset')
+        assert get('ec', 'fan2-rpm') == 1500
+        assert base64.b64decode(get('ec', 'registers'))[0x1803] == 0
         assert get('sio', 'hardware-state')['pme-f4'] == 128
         assert get('sio', 'hardware-state')['inputs']['fan2-rpm'] == 900
         assert len(events(kind='reset')['items']) >= 2

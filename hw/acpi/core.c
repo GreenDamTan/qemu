@@ -439,20 +439,26 @@ void acpi_pm1_evt_reset(ACPIREGS *ar)
 static uint64_t acpi_pm_evt_read(void *opaque, hwaddr addr, unsigned width)
 {
     ACPIREGS *ar = opaque;
-    switch (addr) {
-    case 0:
-        return acpi_pm1_evt_get_sts(ar);
-    case 2:
-        return ar->pm1.evt.en;
-    default:
-        return 0;
-    }
+    uint16_t value = addr < 2 ? acpi_pm1_evt_get_sts(ar) : ar->pm1.evt.en;
+
+    return value >> ((addr & 1) * 8);
 }
 
 static void acpi_pm_evt_write(void *opaque, hwaddr addr, uint64_t val,
                               unsigned width)
 {
     ACPIREGS *ar = opaque;
+    /* Byte-wide PIO is common for indexed board drivers. Preserve the
+     * untouched enable byte, but never echo W1C status bits back. */
+    if (width == 1) {
+        unsigned shift = (addr & 1) * 8;
+
+        val = (val & 0xff) << shift;
+        if (addr >= 2) {
+            val |= ar->pm1.evt.en & ~(0xffu << shift);
+        }
+        addr &= ~1ULL;
+    }
     switch (addr) {
     case 0:
         hardware_sample("pm1", "pm1-sts", 0, ar->pm1.evt.sts, val, "guest");
@@ -470,7 +476,7 @@ static void acpi_pm_evt_write(void *opaque, hwaddr addr, uint64_t val,
 static const MemoryRegionOps acpi_pm_evt_ops = {
     .read = acpi_pm_evt_read,
     .write = acpi_pm_evt_write,
-    .impl.min_access_size = 2,
+    .impl.min_access_size = 1,
     .valid.min_access_size = 1,
     .valid.max_access_size = 2,
     .endianness = DEVICE_LITTLE_ENDIAN,

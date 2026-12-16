@@ -13,6 +13,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "hw/pci/board-identity.h"
 #include "hw/pci/msix.h"
 #include "hw/pci/pcie_port.h"
 #include "hw/pci-bridge/gen_pcie_root_port.h"
@@ -67,6 +68,8 @@ static void gen_rp_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    board_pci_identity(d, &grp->identity);
+
     /*
      * reserving IO space led to worse issues in 6.1, when this hunk was
      * introduced. (see commit: 211afe5c69b59). Keep this broken for 6.1
@@ -108,6 +111,7 @@ static const VMStateDescription vmstate_rp_dev = {
 };
 
 static const Property gen_rp_props[] = {
+    DEFINE_BOARD_PCI_IDENTITY(GenPCIERootPort),
     DEFINE_PROP_UINT32("bus-reserve", GenPCIERootPort,
                        res_reserve.bus, -1),
     DEFINE_PROP_SIZE("io-reserve", GenPCIERootPort,
