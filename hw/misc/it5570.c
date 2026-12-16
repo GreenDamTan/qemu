@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* IT5570 Super I/O, hwmon and optional firmware mailbox with direct byte or indexed BRAM transport. */
+/* IT5570 Super I/O, hwmon and firmware mailbox transports. */
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -24,8 +24,10 @@ struct IT5570State {
     uint16_t sensor, input;
 };
 
-/* IT5570 7.11.4 and 7.12.4. Tachometers count 9.2 MHz / 128,
- * with two pulses per revolution. PWM duty is independent of tach input. */
+/*
+ * IT5570 7.11.4 and 7.12.4. Tachometers count 9.2 MHz / 128,
+ * with two pulses per revolution. PWM duty is independent of tach input.
+ */
 static const uint16_t tach[] = { 0x181e, 0x1820, 0x1845 };
 static const uint16_t adc[] = {
     0x1918, 0x1907, 0x190a, 0x190d, 0x1939, 0x193c, 0x193f, 0x1942
@@ -117,7 +119,8 @@ static uint64_t ec_data_read(void *opaque, hwaddr off, unsigned size)
     return s->result;
 }
 
-static void ec_data_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+static void ec_data_write(void *opaque, hwaddr off, uint64_t value,
+                          unsigned size)
 {
     IT5570State *s = opaque;
 
@@ -148,7 +151,8 @@ static uint64_t ec_bram_read(void *opaque, hwaddr off, unsigned size)
     return off ? s->bram[s->index] : s->index;
 }
 
-static void ec_bram_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+static void ec_bram_write(void *opaque, hwaddr off, uint64_t value,
+                          unsigned size)
 {
     IT5570State *s = opaque;
 
@@ -358,7 +362,8 @@ static void ec_init(Object *obj)
     }
     object_property_add(obj, "input", "uint16", ec_get, ec_set, NULL,
                         &s->input);
-    object_property_add(obj, "registers", "string", ec_snapshot, NULL, NULL, NULL);
+    object_property_add(obj, "registers", "string", ec_snapshot, NULL,
+                        NULL, NULL);
 }
 
 static void ec_class_init(ObjectClass *klass, const void *data)
