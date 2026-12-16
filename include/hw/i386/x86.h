@@ -37,6 +37,8 @@ struct X86MachineClass {
 struct X86MachineState {
     /*< private >*/
     MachineState parent;
+    bool coretemp;
+    int cpu_temperature;
 
     /*< public >*/
 

@@ -464,6 +464,10 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
         s->cmos_index = data & 0x7f;
     } else {
         trace_mc146818_rtc_ioport_write(s->cmos_index, data);
+        if (s->cmos_index >= 0x40 && hardware_events_active()) {
+            hardware_sample("rtc", "cmos", s->cmos_index,
+                            s->cmos_data[s->cmos_index], data, "guest");
+        }
         if (s->alarm_day_at_reg_d &&
             (s->cmos_index == RTC_SECONDS_ALARM ||
              s->cmos_index == RTC_MINUTES_ALARM ||
