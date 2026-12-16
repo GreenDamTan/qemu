@@ -12,12 +12,8 @@ typedef struct BoardPCIIdentity {
     uint8_t revision;
 } BoardPCIIdentity;
 
-#define DEFINE_BOARD_PCI_IDENTITY(type) \
-    DEFINE_PROP_UINT16("board-vendor", type, identity.vendor, 0), \
-    DEFINE_PROP_UINT16("board-device", type, identity.device, UINT16_MAX), \
-    DEFINE_PROP_UINT8("board-revision", type, identity.revision, 0)
-
-static inline void board_pci_identity(PCIDevice *dev, const BoardPCIIdentity *id)
+static inline void board_pci_identity(PCIDevice *dev,
+                                      const BoardPCIIdentity *id)
 {
     if (id->vendor) {
         pci_config_set_vendor_id(dev->config, id->vendor);

@@ -123,6 +123,7 @@ config FYGO_PC_DEVICES
     select PCIE_PORT
     select AHCI_ASMEDIA1062
     select NVME_PCI
+    select IT5570
     select IT8613E
     select USB_XHCI_PCI
     select USB_STORAGE_CLASSIC
