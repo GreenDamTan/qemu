@@ -256,6 +256,16 @@ static void kvm_pit_get_channel_info(PITCommonState *s, PITChannelState *sc,
     pit_get_channel_info_common(s, sc, info);
 }
 
+static void kvm_pit_post_load(PITCommonState *pit)
+{
+    /*
+     * A fresh migration target has not had a running -> stopped transition.
+     * Keep channel reads (including pcspk post_load) from replacing the
+     * incoming PIT state with the kernel defaults before the first resume.
+     */
+    KVM_PIT(pit)->vm_stopped = true;
+}
+
 static void kvm_pit_reset(DeviceState *dev)
 {
     PITCommonState *s = PIT_COMMON(dev);
@@ -333,6 +343,7 @@ static void kvm_pit_class_init(ObjectClass *klass, const void *data)
                                     &kpc->parent_realize);
     k->set_channel_gate = kvm_pit_set_gate;
     k->get_channel_info = kvm_pit_get_channel_info;
+    k->post_load = kvm_pit_post_load;
     device_class_set_legacy_reset(dc, kvm_pit_reset);
     device_class_set_props(dc, kvm_pit_properties);
 }

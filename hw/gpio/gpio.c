@@ -5,12 +5,14 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/hardware-events.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/vmstate-if.h"
 #include "migration/vmstate.h"
 #include "monitor/hmp.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qapi/qapi-commands-misc.h"
 #include "qobject/qdict.h"
 #include "qemu/cutils.h"
@@ -32,6 +34,7 @@ struct GPIOState {
     uint32_t write_mask;
     uint32_t default_value;
     uint32_t value;
+    int64_t changed_ms;
 };
 
 static uint32_t gpio_width_mask(const GPIOState *s)
@@ -41,6 +44,9 @@ static uint32_t gpio_width_mask(const GPIOState *s)
 
 static void gpio_set_value(GPIOState *s, uint32_t value)
 {
+    if ((s->value ^ value) & s->gpio_mask) {
+        s->changed_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    }
     s->value = (s->value & ~s->gpio_mask) | (value & s->gpio_mask);
 }
 
@@ -68,7 +74,12 @@ static void gpio_write(void *opaque, hwaddr addr, uint64_t data,
     uint64_t access_mask = ((UINT64_C(1) << (size * 8)) - 1) << shift;
     uint32_t mask = (uint32_t)access_mask & s->write_mask;
 
-    s->value = (s->value & ~mask) | ((data << shift) & mask);
+    if (mask) {
+        uint32_t old = s->value;
+
+        s->value = (s->value & ~mask) | ((data << shift) & mask);
+        hardware_sample(DEVICE(s)->id, "register", 0, old, s->value, "guest");
+    }
 }
 
 static const MemoryRegionOps gpio_ops = {
@@ -92,7 +103,10 @@ static void gpio_timer_expired(void *opaque)
 {
     GPIOState *s = opaque;
 
+    uint32_t old = s->value;
+
     gpio_set_value(s, s->default_value);
+    hardware_sample(DEVICE(s)->id, "gpio", 0, old, s->value, "timer");
 }
 
 void qmp_gpio(const char *id, uint32_t value, bool has_duration,
@@ -102,6 +116,7 @@ void qmp_gpio(const char *id, uint32_t value, bool has_duration,
         machine_get_container("peripheral"), id);
     GPIOState *s;
     int64_t deadline = 0;
+    uint32_t old;
 
     if (!obj || !object_dynamic_cast(obj, TYPE_GPIO) ||
         !DEVICE(obj)->realized) {
@@ -109,6 +124,10 @@ void qmp_gpio(const char *id, uint32_t value, bool has_duration,
         return;
     }
     s = GPIO(obj);
+    if (!s->gpio_mask) {
+        error_setg(errp, "Register is guest output only");
+        return;
+    }
     if (value & ~gpio_width_mask(s)) {
         error_setg(errp, "Value does not fit in the %u-byte GPIO register",
                    s->size);
@@ -127,7 +146,9 @@ void qmp_gpio(const char *id, uint32_t value, bool has_duration,
     }
 
     timer_del(&s->timer);
+    old = s->value;
     gpio_set_value(s, value);
+    hardware_sample(DEVICE(s)->id, "gpio", 0, old, s->value, "external");
     if (has_duration) {
         timer_mod(&s->timer, deadline);
     }
@@ -159,8 +180,18 @@ static void gpio_reset_hold(Object *obj, ResetType type)
 {
     GPIOState *s = GPIO(obj);
 
-    timer_del(&s->timer);
-    s->value = s->default_value;
+    /* Keep the external level and pending pulse across a warm reset. */
+    s->value = (s->value & s->gpio_mask) | (s->default_value & ~s->gpio_mask);
+}
+
+static void gpio_age(Object *obj, Visitor *v, const char *name,
+                     void *opaque, Error **errp)
+{
+    int64_t elapsed = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) -
+                      GPIO(obj)->changed_ms;
+
+    elapsed = MAX(0, elapsed);
+    visit_type_int64(v, name, &elapsed, errp);
 }
 
 static void gpio_realize(DeviceState *dev, Error **errp)
@@ -191,8 +222,8 @@ static void gpio_realize(DeviceState *dev, Error **errp)
     if (s->gpio_mask == UINT32_MAX) {
         s->gpio_mask = width_mask;
     }
-    if (!s->gpio_mask) {
-        error_setg(errp, "gpio-mask must not be zero");
+    if (!s->gpio_mask && !s->write_mask) {
+        error_setg(errp, "Register requires input or writable bits");
         return;
     }
     if ((s->gpio_mask | s->write_mask | s->default_value) & ~width_mask) {
@@ -215,6 +246,10 @@ static void gpio_realize(DeviceState *dev, Error **errp)
                           TYPE_GPIO, s->size);
     memory_region_add_subregion(get_system_memory(), s->addr, &s->mmio);
     /* 无总线设备不在系统总线的复位树中。 */
+    object_property_add(OBJECT(s), "level-ms", "int", gpio_age,
+                        NULL, NULL, NULL);
+    object_property_add_uint32_ptr(OBJECT(s), "current-value", &s->value,
+                                   OBJ_PROP_FLAG_READ);
     qemu_register_resettable(OBJECT(s));
 }
 

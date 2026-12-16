@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/hardware-events.h"
 #include "qemu/cutils.h"
 #include "qemu/module.h"
 #include "qemu/bcd.h"
@@ -65,6 +66,7 @@
 
 #define RTC_ISA_BASE 0x70
 
+static void rtc_get_time(MC146818RtcState *s, struct tm *tm);
 static void rtc_set_time(MC146818RtcState *s);
 static void rtc_update_time(MC146818RtcState *s);
 static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm);
@@ -393,6 +395,33 @@ static uint64_t get_next_alarm(MC146818RtcState *s)
     hour = alarm_hour - cur_hour;
     min = hour * MIN_PER_HOUR + alarm_min - cur_min;
     sec = min * SEC_PER_MIN + alarm_sec - cur_sec;
+    if (s->alarm_day_at_reg_d && (s->cmos_data[RTC_REG_D] & 0x3f)) {
+        struct tm tm = { 0 };
+        int day = rtc_from_bcd(s, s->cmos_data[RTC_REG_D] & 0x3f);
+
+        rtc_get_time(s, &tm);
+        if (day >= 1 && day <= 31 && (day != tm.tm_mday || sec <= 0)) {
+            /* On a later date a wildcard first matches at midnight. */
+            int target = 0;
+            int now = (cur_hour * 60 + cur_min) * 60 + cur_sec;
+            time_t base = mktimegm(&tm);
+
+            for (int i = 0; i < 3; i++) {
+                int reg = RTC_HOURS_ALARM - 2 * i;
+                int field = rtc_from_bcd(s, s->cmos_data[reg]);
+
+                target = target * 60 + (field < 0 ? 0 :
+                         (i ? field : convert_hour(s, field)));
+            }
+            for (int n = 1; n <= 62; n++) {
+                time_t next = base + n * SEC_PER_DAY;
+
+                if (gmtime_r(&next, &tm) && tm.tm_mday == day) {
+                    return n * SEC_PER_DAY + target - now;
+                }
+            }
+        }
+    }
     return sec <= 0 ? sec + SEC_PER_DAY : sec;
 }
 
@@ -435,6 +464,14 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
         s->cmos_index = data & 0x7f;
     } else {
         trace_mc146818_rtc_ioport_write(s->cmos_index, data);
+        if (s->alarm_day_at_reg_d &&
+            (s->cmos_index == RTC_SECONDS_ALARM ||
+             s->cmos_index == RTC_MINUTES_ALARM ||
+             s->cmos_index == RTC_HOURS_ALARM ||
+             s->cmos_index == RTC_REG_B || s->cmos_index == RTC_REG_D)) {
+            hardware_sample("rtc", "alarm", s->cmos_index,
+                            s->cmos_data[s->cmos_index], data, "guest");
+        }
         switch(s->cmos_index) {
         case RTC_SECONDS_ALARM:
         case RTC_MINUTES_ALARM:
@@ -539,6 +576,7 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             if (s->alarm_day_at_reg_d) {
                 s->cmos_data[RTC_REG_D] =
                     (s->cmos_data[RTC_REG_D] & 0xc0) | (data & 0x3f);
+                check_update_timer(s);
             }
             break;
         default:
@@ -871,6 +909,9 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
     ISADevice *isadev = ISA_DEVICE(dev);
     MC146818RtcState *s = MC146818_RTC(dev);
 
+    if (s->alarm_day_at_reg_d) {
+        hardware_events_enable();
+    }
     s->cmos_data[RTC_REG_A] = 0x26;
     s->cmos_data[RTC_REG_B] = 0x02;
     s->cmos_data[RTC_REG_C] = 0x00;
