@@ -123,7 +123,10 @@ static const VMStateDescription vmstate_rp_dev = {
 };
 
 static const Property gen_rp_props[] = {
-    DEFINE_BOARD_PCI_IDENTITY(GenPCIERootPort),
+    DEFINE_PROP_UINT16("board-vendor", GenPCIERootPort, identity.vendor, 0),
+    DEFINE_PROP_UINT16("board-device", GenPCIERootPort, identity.device,
+                       UINT16_MAX),
+    DEFINE_PROP_UINT8("board-revision", GenPCIERootPort, identity.revision, 0),
     DEFINE_PROP_UINT32("bus-reserve", GenPCIERootPort,
                        res_reserve.bus, -1),
     DEFINE_PROP_SIZE("io-reserve", GenPCIERootPort,

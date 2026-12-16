@@ -133,7 +133,10 @@ static void pcie_ahci_exit(PCIDevice *dev)
 }
 
 static const Property pcie_ahci_properties[] = {
-    DEFINE_BOARD_PCI_IDENTITY(PcieAHCIState),
+    DEFINE_PROP_UINT16("board-vendor", PcieAHCIState, identity.vendor, 0),
+    DEFINE_PROP_UINT16("board-device", PcieAHCIState, identity.device,
+                       UINT16_MAX),
+    DEFINE_PROP_UINT8("board-revision", PcieAHCIState, identity.revision, 0),
     DEFINE_PROP_UINT32("ports", PcieAHCIState, ports, 4),
 };
 

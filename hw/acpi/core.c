@@ -448,8 +448,10 @@ static void acpi_pm_evt_write(void *opaque, hwaddr addr, uint64_t val,
                               unsigned width)
 {
     ACPIREGS *ar = opaque;
-    /* Byte-wide PIO is common for indexed board drivers. Preserve the
-     * untouched enable byte, but never echo W1C status bits back. */
+    /*
+     * Byte-wide PIO is common for indexed board drivers. Preserve the
+     * untouched enable byte, but never echo W1C status bits back.
+     */
     if (width == 1) {
         unsigned shift = (addr & 1) * 8;
 
