@@ -576,6 +576,33 @@ static void reevaluate_kind(USB4Fabric *f, bool usb3, USB4TunnelReason why)
             }
         }
         st = usb4_tunnel_evaluate(&in);
+        /*
+         * A software CM can pulse Downstream Port Reset as it takes over
+         * from firmware. Keep the boot PCI function (including bridge bus
+         * numbers) through that one transition. A real cable removal,
+         * changed device or expired handoff always tears the path down.
+         */
+        if (!usb3 && t->boot_path && st == USB4_TUNNEL_DOWN) {
+            USB4Router *parent = r;
+
+            while (parent->up_port && parent->up_port->partner) {
+                USB4Port *p = parent->up_port->partner;
+
+                if (p->dpr) {
+                    t->handing_over = true;
+                    break;
+                }
+                parent = p->router;
+            }
+            t->boot_path = false;
+        }
+        if (t->handing_over) {
+            if (st == USB4_TUNNEL_DOWN && in.device_attached &&
+                t->dev == r->dev) {
+                continue;
+            }
+            t->handing_over = false;
+        }
         t->prev = t->state;
         if (st == t->state) {
             continue;
@@ -649,6 +676,11 @@ bool usb4_fabric_adapter_up(USB4Router *r, USB4Adapter *a)
         p = r->ports[a->usb4_port - 1].partner;
         c = p ? p->router : NULL;
     } else {
+        return false;
+    }
+    /* Keep the boot bridge enumerated, but report Detect until the OS
+     * connection manager has programmed both directions of its new path. */
+    if (c && !usb3 && c->tunnel.handing_over) {
         return false;
     }
     return c && (usb3 ? c->usb3.state : c->tunnel.state) == USB4_TUNNEL_UP;
@@ -1042,6 +1074,17 @@ static uint64_t make_uuid(uint16_t vendor, const uint8_t *seed, size_t len)
     return ((uint64_t)vendor << 48) | ((h << 4) & 0x0000fffffffffff0ULL);
 }
 
+static void end_boot_handoff(void *opaque)
+{
+    USB4Fabric *f = opaque;
+
+    for (unsigned i = 0; i < f->ndr; i++) {
+        f->dr[i]->tunnel.boot_path = false;
+        f->dr[i]->tunnel.handing_over = false;
+    }
+    usb4_fabric_reevaluate(f, USB4_TUNNEL_REASON_SURPRISE);
+}
+
 USB4Fabric *usb4_fabric_new(USB4Host *h, const USB4FabricConfig *cfg)
 {
     USB4Fabric *f = g_new0(USB4Fabric, 1);
@@ -1104,6 +1147,7 @@ USB4Fabric *usb4_fabric_new(USB4Host *h, const USB4FabricConfig *cfg)
     }
     f->hr = r;
     f->preos_window = cfg->preos_cm;
+    f->handoff_timer = usb4_timer_new(end_boot_handoff, f);
     usb4_router_reset(r);
     trace_usb4_fabric_new(nports, r->vendor_id, r->product_id, r->uuid);
     return f;
@@ -1114,6 +1158,7 @@ void usb4_fabric_free(USB4Fabric *f)
     if (!f) {
         return;
     }
+    usb4_timer_free(f->handoff_timer);
     for (unsigned d = 0; d < f->ndr; d++) {
         usb4_router_free(f->dr[d]);
     }
@@ -1150,6 +1195,11 @@ static void fabric_reset(USB4Fabric *f, bool wakeup)
      * disconnected; attached devices retrain afterwards.
      */
     trace_usb4_fabric_reset();
+    usb4_timer_del(f->handoff_timer);
+    for (unsigned i = 0; i < f->ndr; i++) {
+        f->dr[i]->tunnel.boot_path = false;
+        f->dr[i]->tunnel.handing_over = false;
+    }
     /*
      * With an ICM the firmware re-establishes the fabric within the same
      * reset (ARCHITECTURE.md 4.2b), so tunnels are evaluated once, after
@@ -1217,6 +1267,14 @@ void usb4_fabric_preos_end(USB4Fabric *f)
 {
     if (f && f->preos_window) {
         f->preos_window = false;
+        for (unsigned i = 0; i < f->ndr; i++) {
+            USB4TunnelTrack *t = &f->dr[i]->tunnel;
+
+            t->boot_path = t->state == USB4_TUNNEL_UP;
+        }
+        /* Userspace authorization may not run until the live OS has
+         * mounted its root filesystem and started its device services. */
+        usb4_timer_mod_ms(f->handoff_timer, 90000);
         trace_usb4_preos_end();
     }
 }
