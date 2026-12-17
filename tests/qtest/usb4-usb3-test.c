@@ -71,6 +71,7 @@
  * 1, USB3 Gen X Up = 4.
  */
 #define H_LANE          1
+#define H_PCIE          6
 #define H_USB3          8
 #define D_LANE          1
 #define D_USB3          4
@@ -1394,6 +1395,56 @@ static void dock_map(T *t)
     g_assert_cmphex(cfg_readl(t, 5, 0, 0), ==, 0x000d1b36);    /* xHCI */
 }
 
+static void boot_pcie_reset(bool unplug)
+{
+    T *t = g_new0(T, 1);
+    const char *tp = "/machine/peripheral/tp0";
+    g_autofree char *state = NULL;
+
+    t->img = make_img();
+    t->qts = qtest_init("-machine q35 -nodefaults "
+                        "-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off "
+                        "-drive if=none,id=disk0,file=null-co://,format=raw "
+                        "-device usb4-tunnel-port,id=tp0,bus=pcie.0,addr=3,chassis=1 "
+                        "-device usb4-host,id=u4,bus=pcie.0,addr=4,tunnel-port=tp0,"
+                        "preos-cm=on,msix=off,msi=off "
+                        "-device usb4-device,id=enc0,bus=u4.0,port=1,dock=on,"
+                        "drive=disk0,serial=QTDPR");
+    pc_alloc_init(&t->alloc, t->qts, ALLOC_NO_FLAGS);
+    rings_setup(t, 0, NHI_DEVFN);
+    cfg_writel(t, 0, TP_DEVFN, 0x18, 0x00050100);
+    g_assert_cmphex(cfg_readl(t, 1, 0, 0), !=, 0xffffffff);
+    /* PORT_CS_19: reset the downstream port during OS takeover. */
+    wr1(t, 0, CS_ADAPTER, H_LANE, 0x20 + 19, 1);
+    step(t, 50);
+    wr1(t, 0, CS_ADAPTER, H_LANE, 0x20 + 19, 0);
+    settle(t);
+    /* PCI enumeration survives, but the CM must see LTSSM Detect. */
+    g_assert_cmphex(rd1(t, 0, CS_ADAPTER, H_PCIE, 0x10) & (0xfu << 25),
+                    ==, 0);
+    step(t, 35000);
+    g_assert_cmphex(cfg_readl(t, 1, 0, 0), !=, 0xffffffff);
+    if (unplug) {
+        qom_set_bool(t, ENC0, "x-cable", false);
+    } else {
+        step(t, 60000);
+    }
+    step(t, 500);
+    state = qom_get_str(t, tp, "tunnel");
+    g_assert_cmpstr(state, ==, "down");
+    t_stop(t);
+}
+
+static void test_boot_pcie_reset(void)
+{
+    boot_pcie_reset(true);
+}
+
+static void test_boot_pcie_timeout(void)
+{
+    boot_pcie_reset(false);
+}
+
 /*
  * q35, tunnel port tp0 on pcie.0 (two for Ice Lake), host at 00:04.0 with
  * @profile, a TB3 dock (dialect=tb3 dock=on) on port 1 whose usb-drive is
@@ -1505,6 +1556,8 @@ int main(int argc, char **argv)
     qtest_add_func("/usb4-usb3/hub", test_hub);
     qtest_add_func("/usb4-usb3/system-reset", test_system_reset);
     qtest_add_func("/usb4-usb3/preos", test_preos);
+    qtest_add_func("/usb4-usb3/boot-pcie-reset", test_boot_pcie_reset);
+    qtest_add_func("/usb4-usb3/boot-pcie-timeout", test_boot_pcie_timeout);
     qtest_add_func("/usb4-usb3/refused", test_refused);
     qtest_add_func("/usb4-usb3/icm-dock-ar", test_icm_dock_ar);
     qtest_add_func("/usb4-usb3/icm-dock-icl", test_icm_dock_icl);
