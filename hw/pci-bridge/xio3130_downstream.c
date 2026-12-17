@@ -42,11 +42,6 @@
 #define XIO3130_EXP_OFFSET              0x90
 #define XIO3130_AER_OFFSET              0x100
 
-typedef struct XIO3130Downstream {
-    PCIESlot parent_obj;
-    BoardPCIIdentity identity;
-} XIO3130Downstream;
-
 static void xio3130_downstream_write_config(PCIDevice *d, uint32_t address,
                                          uint32_t val, int len)
 {
@@ -75,7 +70,7 @@ static void xio3130_downstream_realize(PCIDevice *d, Error **errp)
     PCIESlot *s = PCIE_SLOT(d);
     int rc;
 
-    board_pci_identity(d, &((XIO3130Downstream *)d)->identity);
+    board_pci_identity(d, &s->board_identity);
     pci_bridge_initfn(d, TYPE_PCIE_BUS);
     pcie_port_init_reg(d);
 
@@ -142,10 +137,10 @@ static void xio3130_downstream_exitfn(PCIDevice *d)
 }
 
 static const Property xio3130_downstream_props[] = {
-    DEFINE_PROP_UINT16("board-vendor", XIO3130Downstream, identity.vendor, 0),
-    DEFINE_PROP_UINT16("board-device", XIO3130Downstream, identity.device,
+    DEFINE_PROP_UINT16("board-vendor", PCIESlot, board_identity.vendor, 0),
+    DEFINE_PROP_UINT16("board-device", PCIESlot, board_identity.device,
                        UINT16_MAX),
-    DEFINE_PROP_UINT8("board-revision", XIO3130Downstream, identity.revision, 0),
+    DEFINE_PROP_UINT8("board-revision", PCIESlot, board_identity.revision, 0),
     DEFINE_PROP_BIT(COMPAT_PROP_PCP, PCIDevice, cap_present,
                     QEMU_PCIE_SLTCAP_PCP_BITNR, true),
 };
@@ -185,7 +180,7 @@ static void xio3130_downstream_class_init(ObjectClass *klass, const void *data)
 static const TypeInfo xio3130_downstream_info = {
     .name          = TYPE_XIO3130_DOWNSTREAM,
     .parent        = TYPE_PCIE_SLOT,
-    .instance_size = sizeof(XIO3130Downstream),
+    .instance_size = sizeof(PCIESlot),
     .class_init    = xio3130_downstream_class_init,
     .interfaces = (const InterfaceInfo[]) {
         { INTERFACE_PCIE_DEVICE },
