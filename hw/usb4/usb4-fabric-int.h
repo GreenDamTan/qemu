@@ -318,6 +318,8 @@ typedef struct USB4HPEvent {
  * PCIe Upstream adapter.
  */
 typedef struct USB4TunnelTrack {
+    bool boot_path;
+    bool handing_over;
     USB4TunnelState state;
     USB4TunnelState prev;     /* during usb4_fabric_reevaluate() */
     USB4TunnelReason reason;
@@ -450,6 +452,7 @@ struct USB4Fabric {
         uint8_t data[USB4_CTL_MAX_FRAME];
     } held[16];
     bool preos_window;                       /* firmware CM still in charge */
+    USB4Timer *handoff_timer;
 };
 
 /*
