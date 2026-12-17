@@ -6,6 +6,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "chardev/char-fe.h"
+#include "net/net.h"
 #include "usb4-fabric-int.h"
 
 #define TYPE_USB4_PEER "usb4-peer"
@@ -14,6 +15,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(USB4Peer, USB4_PEER)
 struct USB4Peer {
     DeviceState parent_obj;
     CharFrontend chr;
+    NICConf conf;
+    NICState *nic;
+    unsigned guest_hop;
+    uint16_t frame_id;
+    uint8_t packet[65536 + 18];
+    size_t offset;
+    unsigned next, fragments, packet_id;
     uint32_t port;
     USB4Port *dfp;
     uint8_t rx[4 + USB4_PEER_MAX_DATA];
@@ -21,6 +29,8 @@ struct USB4Peer {
     GByteArray *tx;
     guint watch;
 };
+
+#include "usb4-peer-net.c.inc"
 
 /* The two hosts can use different port numbers for the same cable. */
 void usb4_peer_control(USB4Router *hr, uint64_t route, uint8_t pdf,
@@ -73,6 +83,17 @@ void usb4_peer_send(USB4Peer *s, unsigned hop, uint8_t pdf,
 
     if (!len || len > USB4_PEER_MAX_DATA ||
         s->tx->len + len + 4 > 1024 * 1024) {
+        return;
+    }
+    if (s->nic) {
+        if (!hop) {
+            tbnet_control(s, pdf, frame, len);
+        } else if (hop == 1) {
+            s->dfp->bonded = true;
+            usb4_fabric_port_changed(s->dfp);
+        } else if (hop == s->guest_hop && pdf == 0x12) {
+            tbnet_transmit(s, frame, len);
+        }
         return;
     }
     usb4_put_be32(buf, ((uint32_t)pdf << 24) | (hop << 16) | len);
@@ -203,8 +224,9 @@ static void peer_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "Invalid USB4 host port %u", s->port);
         return;
     }
-    if (!qemu_chr_fe_backend_connected(&s->chr)) {
-        error_setg(errp, "USB4 peer requires a chardev");
+    if (qemu_chr_fe_backend_connected(&s->chr) == !!s->conf.peers.ncs[0] ||
+        s->conf.peers.queues > 1) {
+        error_setg(errp, "USB4 peer requires either a chardev or a single netdev");
         return;
     }
     p = &f->hr->ports[s->port - 1];
@@ -215,6 +237,23 @@ static void peer_realize(DeviceState *dev, Error **errp)
     s->dfp = p;
     s->tx = g_byte_array_new();
     p->peer = s;
+    if (s->conf.peers.ncs[0]) {
+        qemu_macaddr_default_if_unset(&s->conf.macaddr);
+        s->nic = qemu_new_nic(&tbnet_info, &s->conf, TYPE_USB4_PEER,
+                              dev->id, &dev->mem_reentrancy_guard, s);
+        qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
+        p->peer_route = 1;
+        memset(p->peer_uuid, 0, 16);
+        memcpy(p->peer_uuid, s->conf.macaddr.a, 6);
+        p->peer_uuid[6] = 0x40;
+        p->peer_uuid[8] = 0x80;
+        p->peer_connected = true;
+        usb4_fabric_port_changed(p);
+        if (f->icm) {
+            usb4_icm_peer_event(p, true);
+        }
+        return;
+    }
     qemu_chr_fe_set_handlers(&s->chr, peer_can_read, peer_read, peer_event,
                              NULL, s, NULL, true);
 }
@@ -223,9 +262,14 @@ static void peer_unrealize(DeviceState *dev)
 {
     USB4Peer *s = USB4_PEER(dev);
 
-    qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL, NULL,
-                             NULL, false);
-    qemu_chr_fe_disconnect(&s->chr);
+    if (s->nic) {
+        qemu_del_nic(s->nic);
+        s->nic = NULL;
+    } else {
+        qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL, NULL,
+                                 NULL, false);
+        qemu_chr_fe_disconnect(&s->chr);
+    }
     peer_event(s, CHR_EVENT_CLOSED);
     g_byte_array_unref(s->tx);
     s->dfp->peer = NULL;
@@ -241,6 +285,7 @@ static bool peer_connected(Object *obj, Error **errp)
 
 static const Property peer_props[] = {
     DEFINE_PROP_UINT32("port", USB4Peer, port, 0),
+    DEFINE_NIC_PROPERTIES(USB4Peer, conf),
     DEFINE_PROP_CHR("chardev", USB4Peer, chr),
 };
 
