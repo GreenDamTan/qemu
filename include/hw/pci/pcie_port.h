@@ -24,6 +24,7 @@
 #include "hw/pci/pci_bridge.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/pci/pci_device.h"
+#include "hw/pci/board-identity.h"
 #include "qom/object.h"
 
 #define TYPE_PCIE_PORT "pcie-port"
@@ -51,6 +52,9 @@ struct PCIESlot {
     /*< private >*/
     PCIEPort    parent_obj;
     /*< public >*/
+
+    /* XIO3130 subclasses embed PCIESlot directly. */
+    BoardPCIIdentity board_identity;
 
     /* pci express switch port with slot */
     uint8_t     chassis;
