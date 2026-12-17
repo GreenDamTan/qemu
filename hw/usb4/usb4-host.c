@@ -3018,6 +3018,29 @@ static void usb4_host_exit(PCIDevice *pd)
  * machine reset has completed and before the CPUs run again: devices
  * may not be realized inside a reset phase.
  */
+static void usb4_reconcile_path(USB4Fabric *fabric, USB4TunnelPort *tp,
+                                USB4Device *dev)
+{
+    usb4_tunnel_port_cold_reconcile(tp, dev);
+    if (!dev) {
+        return;
+    }
+
+    /*
+     * The parent switch creates the downstream targets. Finish each
+     * active path before firmware assigns bus numbers and BARs.
+     */
+    for (unsigned i = 1; i <= usb4_device_downstream_ports(dev); i++) {
+        USB4TunnelPort *down = usb4_device_get_pcie_down_target(dev, i);
+        USB4Device *child;
+
+        if (down && usb4_fabric_chained_tunnel(fabric, dev, i, &child) ==
+                    USB4_TUNNEL_UP && child) {
+            usb4_reconcile_path(fabric, down, child);
+        }
+    }
+}
+
 static void usb4_host_reconcile_tunnels(Notifier *n, void *data)
 {
     USB4Host *s = container_of(n, USB4Host, post_reset);
@@ -3043,7 +3066,7 @@ static void usb4_host_reconcile_tunnels(Notifier *n, void *data)
         USB4TunnelPort *tp = usb4_host_get_port_tunnel(s, p);
 
         if (tp && usb4_fabric_tunnel_state(s->fabric, p) == USB4_TUNNEL_UP) {
-            usb4_tunnel_port_cold_reconcile(tp, s->port_dev[p]);
+            usb4_reconcile_path(s->fabric, tp, s->port_dev[p]);
         }
     }
 }
