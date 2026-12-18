@@ -1834,13 +1834,17 @@ void usb4_tunnel_slot_unrealize(USB4TunnelSlot *ts)
     ts->ep_state = EP_NONE;
     ts_retrain_end(ts);
     usb4_harness_free(ts);
-    /* Namespaces still present go away with the subsystem bus. */
+    /*
+     * Removing an upstream dock destroys its downstream slots before
+     * their removal BH can run. Named namespaces are also parented
+     * under /machine/peripheral and outlive the bus unless unparented.
+     * The secondary bus has already unrealized the controller here.
+     */
     while (ts->ns_devs->len) {
-        object_unref(g_ptr_array_steal_index(ts->ns_devs, 0));
+        g_ptr_array_add(ts->ns_dead,
+                        g_ptr_array_steal_index(ts->ns_devs, 0));
     }
-    while (ts->ns_dead->len) {
-        object_unref(g_ptr_array_steal_index(ts->ns_dead, 0));
-    }
+    ts_ns_release(ts);
     g_ptr_array_free(ts->ns_devs, true);
     g_ptr_array_free(ts->ns_dead, true);
     ts->ns_devs = ts->ns_dead = NULL;
@@ -2081,7 +2085,15 @@ void usb4_tunnel_port_cold_reconcile(USB4TunnelPort *p, USB4Device *dev)
     ts->reason = USB4_TUNNEL_REASON_UP;
     ts->awaiting_ack = false;
     ts_tunnel_gate(ts, false);
+    /*
+     * Opening a block backend can poll the main loop. Keep sibling
+     * ports from hot-plugging while firmware paths are cold-plugged.
+     */
+    if (!usb4_tunnel_slot_lifecycle_begin(ts)) {
+        return;
+    }
     if (ts_insert(ts, true) != TS_INSERT_OK) {
+        usb4_tunnel_slot_lifecycle_end(ts);
         return;
     }
     /*
@@ -2097,6 +2109,7 @@ void usb4_tunnel_port_cold_reconcile(USB4TunnelPort *p, USB4Device *dev)
         shpc_reset(ts->bridge);
     }
     usb4_tunnel_slot_update_gate(ts);
+    usb4_tunnel_slot_lifecycle_end(ts);
 }
 
 uint16_t usb4_tunnel_port_rid(USB4TunnelPort *p)

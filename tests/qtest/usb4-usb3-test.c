@@ -1435,6 +1435,61 @@ static void boot_pcie_reset(bool unplug)
     t_stop(t);
 }
 
+static void test_boot_pcie_chain(void)
+{
+    T t = { 0 };
+
+    t.qts = qtest_init("-machine q35 -nodefaults "
+                       "-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off "
+                       "-global usb4-tunnel-dsp.x-reserve-for-dock=on "
+                       "-device usb4-tunnel-port,id=tp0,bus=pcie.0,addr=3,"
+                       "chassis=1,x-force-tunnel=on "
+                       "-device usb4-host,id=u4,bus=pcie.0,addr=4,"
+                       "tunnel-port=tp0,preos-cm=on "
+                       "-device usb4-device,id=d0,bus=u4.0,port=1,dock=on,"
+                       "downstream-ports=3 "
+                       "-device usb4-device,id=extra,bus=u4.0,parent=d0,port=1 "
+                       "-blockdev driver=null-co,node-name=leaf,size=1073741824 "
+                       "-device usb4-device,id=d1,bus=u4.0,parent=d0,port=2,"
+                       "dock=on,downstream-ports=3,drive=leaf,"
+                       "x-dock-nvme-hotplug=on");
+    for (int i = 0; i < 2; i++) {
+        cfg_writel(&t, 0, TP_DEVFN, 0x18, 0x000a0100);
+        cfg_writel(&t, 1, 0, 0x18, 0x000a0201);
+        cfg_writel(&t, 2, 3 << 3, 0x18, 0x00030302);
+        cfg_writel(&t, 2, 4 << 3, 0x18, 0x00090402);
+        cfg_writel(&t, 4, 0, 0x18, 0x00090504);
+        cfg_writel(&t, 5, 0, 0x18, 0x00060605);
+        g_assert_cmphex(cfg_readl(&t, 3, 0, 0), ==, 0x00101b36);
+        g_assert_cmphex(cfg_readl(&t, 6, 0, 0), ==, 0x00101b36);
+        /* Only the first dock reserves another complete dock per port. */
+        g_assert_cmphex(cfg_readl(&t, 2, 3 << 3, 0), ==, 0x000c1b36);
+        g_assert_cmphex(cfg_readl(&t, 5, 3 << 3, 0), ==, 0x8233104c);
+        /* XIO3130 PCIe capability at 0x90: no command completion on docks. */
+        g_assert_true(cfg_readl(&t, 2, 3 << 3, 0xa4) & (1U << 18));
+        g_assert_true(cfg_readl(&t, 5, 3 << 3, 0xa4) & (1U << 18));
+        if (!i) {
+            qtest_system_reset(t.qts);
+        }
+    }
+    /* Pulling the parent must release the child namespace's backend. */
+    qom_set_bool(&t, "/machine/peripheral/d0", "x-cable", false);
+    for (int i = 0; ; i++) {
+        g_autoptr(QDict) reply = NULL;
+
+        step(&t, 100);
+        reply = qtest_qmp(t.qts, "{'execute':'blockdev-del',"
+                          "'arguments':{'node-name':'leaf'}}");
+        if (qdict_haskey(reply, "return")) {
+            break;
+        }
+        /* Finalization waits for an RCU grace period in real time. */
+        g_assert_cmpint(i, <, 200);
+        g_usleep(10000);
+    }
+    qtest_quit(t.qts);
+}
+
 static void test_boot_pcie_reset(void)
 {
     boot_pcie_reset(true);
@@ -1557,6 +1612,7 @@ int main(int argc, char **argv)
     qtest_add_func("/usb4-usb3/system-reset", test_system_reset);
     qtest_add_func("/usb4-usb3/preos", test_preos);
     qtest_add_func("/usb4-usb3/boot-pcie-reset", test_boot_pcie_reset);
+    qtest_add_func("/usb4-usb3/boot-pcie-chain", test_boot_pcie_chain);
     qtest_add_func("/usb4-usb3/boot-pcie-timeout", test_boot_pcie_timeout);
     qtest_add_func("/usb4-usb3/refused", test_refused);
     qtest_add_func("/usb4-usb3/icm-dock-ar", test_icm_dock_ar);

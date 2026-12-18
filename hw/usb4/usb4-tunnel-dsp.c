@@ -117,7 +117,12 @@ static void dsp_realize(PCIDevice *d, Error **errp)
         error_propagate(errp, local_err);
         return;
     }
-    if (s->reserve_for_dock) {
+    /*
+     * Each first-level DFP reserves space for a complete dock. Repeating
+     * the reservation on its children can exceed the parent's bus range
+     * and leave SeaBIOS with a subordinate bus below the secondary bus.
+     */
+    if (s->reserve_for_dock && s->depth <= 1) {
         PCIResReserve reserve = {
             .bus = 8,
             .io = -1,
@@ -150,6 +155,14 @@ static void dsp_realize(PCIDevice *d, Error **errp)
      */
     pci_long_test_and_set_mask(d->config + d->exp.exp_cap + PCI_EXP_LNKCAP,
                                PCI_EXP_LNKCAP_DLLLARC);
+    if (s->dev_path) {
+        /*
+         * A dock can vanish together with all of its downstream ports.
+         * The guest cannot poll their command status during teardown.
+         */
+        pci_long_test_and_set_mask(d->config + d->exp.exp_cap + PCI_EXP_SLTCAP,
+                                   PCI_EXP_SLTCAP_NCCS);
+    }
     pcie_cap_slot_enable_dllsc(d);
     if (!usb4_tunnel_slot_realize(&s->slot, d, &dsp_slot_ops, errp)) {
         USB4_TUNNEL_DSP_GET_CLASS(s)->parent_exit(d);
