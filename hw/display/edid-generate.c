@@ -415,6 +415,18 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
     }
 
     generate_timings(&timings, refresh_rate, info->prefx, info->prefy);
+    if (info->fixed_edid) {
+        /* Keep 4K60 in the base block and fit the DTD sync fields. */
+        timings.xfront = 48;
+        timings.xsync = 32;
+        timings.xblank = 160;
+        timings.yfront = 3;
+        timings.ysync = 5;
+        timings.yblank = MAX(12, info->prefy / 32);
+        timings.clock = ((uint64_t)refresh_rate *
+                         (info->prefx + timings.xblank) *
+                         (info->prefy + timings.yblank) + 5000000) / 10000000;
+    }
     if (info->prefx >= 4096 || info->prefy >= 4096 || timings.clock >= 65536) {
         large_screen = 1;
     }
@@ -514,6 +526,21 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
      */
 
     edid_desc_ranges(desc);
+    if (info->fixed_edid) {
+        /* Avoid contradicting the preferred mode with the default limits. */
+        uint64_t total = (uint64_t)info->prefx + timings.xblank;
+        uint64_t khz = DIV_ROUND_UP(timings.clock * 10, total);
+        uint32_t hz = DIV_ROUND_UP(refresh_rate, 1000);
+
+        if (khz > 255 || hz > 255 || timings.clock > 255000) {
+            edid_desc_dummy(desc);
+        } else {
+            desc[5] = MIN(desc[5], refresh_rate / 1000);
+            desc[6] = MAX(desc[6], hz);
+            desc[7] = MIN(desc[7], khz > 1 ? khz - 1 : 1);
+            desc[8] = MAX(desc[8], khz);
+        }
+    }
     desc = edid_desc_next(edid, dta, desc);
 
     if (desc && info->name) {
@@ -534,6 +561,10 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
     /* =============== display id extensions =============== */
 
     if (did && large_screen) {
+        if (info->fixed_edid && timings.clock) {
+            /* DisplayID type I encodes pixel clock in 10 kHz units minus 1. */
+            timings.clock--;
+        }
         qemu_displayid_generate(did, &timings, info->prefx, info->prefy,
                                 width_mm, height_mm);
     }
