@@ -487,6 +487,11 @@ void pcie_cap_update_power(PCIDevice *hotplug_dev)
  */
 static void pcie_cap_slot_event(PCIDevice *dev, PCIExpressHotPlugEvent event)
 {
+    if (event == PCI_EXP_HP_EV_CCI &&
+        (pci_get_long(dev->config + dev->exp.exp_cap + PCI_EXP_SLTCAP) &
+         PCI_EXP_SLTCAP_NCCS)) {
+        return;
+    }
     /* Minor optimization: if nothing changed - no event is needed. */
     if (pci_word_test_and_set_mask(dev->config + dev->exp.exp_cap +
                                    PCI_EXP_SLTSTA, event) == event) {
