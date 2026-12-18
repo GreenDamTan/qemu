@@ -60,6 +60,7 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
     size_t output_idx;
     VirtIOGPUOutputList *node;
     qemu_edid_info info = {
+        .fixed_edid = !scanout && g->conf.fixed_edid,
         .width_mm = g->req_state[scanout].width_mm,
         .height_mm = g->req_state[scanout].height_mm,
         .prefx = g->req_state[scanout].width,
@@ -101,7 +102,8 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
 {
     VirtIOGPUBase *g = opaque;
 
-    if (idx >= g->conf.max_outputs) {
+    /* A fixed primary monitor ignores window resizing by display clients. */
+    if (idx >= g->conf.max_outputs || (!idx && g->conf.fixed_edid)) {
         return;
     }
 
@@ -230,6 +232,9 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
 
     g->enabled_output_bitmask = 1;
 
+    g->req_state[0].width_mm = g->conf.width_mm;
+    g->req_state[0].height_mm = g->conf.height_mm;
+    g->req_state[0].refresh_rate = g->conf.refresh_rate;
     g->req_state[0].width = g->conf.xres;
     g->req_state[0].height = g->conf.yres;
 

@@ -130,6 +130,10 @@ enum virtio_gpu_base_conf_flags {
 struct virtio_gpu_base_conf {
     uint32_t max_outputs;
     uint32_t flags;
+    bool fixed_edid;
+    uint16_t width_mm;
+    uint16_t height_mm;
+    uint32_t refresh_rate;
     uint32_t xres;
     uint32_t yres;
     uint64_t hostmem;
@@ -176,6 +180,10 @@ struct VirtIOGPUBaseClass {
     DEFINE_PROP_VIRTIO_GPU_OUTPUT_LIST("outputs", _state, _conf.outputs), \
     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
+    DEFINE_PROP_UINT16("width-mm", _state, _conf.width_mm, 0),             \
+    DEFINE_PROP_UINT16("height-mm", _state, _conf.height_mm, 0),           \
+    DEFINE_PROP_BOOL("fixed-edid", _state, _conf.fixed_edid, false),       \
+    DEFINE_PROP_UINT32("refresh_rate", _state, _conf.refresh_rate, 0), \
     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
     DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800)
 
