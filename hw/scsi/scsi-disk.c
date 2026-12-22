@@ -20,6 +20,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/block/storage-health.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
@@ -657,6 +658,152 @@ static uint8_t *scsi_get_buf(SCSIRequest *req)
     return (uint8_t *)r->iov.iov_base;
 }
 
+static StorageHealth *scsi_health(SCSIDiskState *s)
+{
+    BusState *bus = qdev_get_parent_bus(DEVICE(s));
+    StorageHealth *h = storage_health(OBJECT(s));
+
+    if (!h && bus && bus->parent) {
+        h = storage_health(OBJECT(bus->parent));
+    }
+    return h;
+}
+
+static int health_log(StorageHealth *h, uint8_t page, uint8_t *buf)
+{
+    uint8_t *p = buf + 4;
+    uint8_t temp = health_get(h, "temp", 0xff);
+    int len;
+
+    buf[0] = page;
+    switch (page) {
+    case 0:
+        memcpy(p, (uint8_t[]) { 0, 2, 3, 0xd, 0xe, 0x2f }, 6);
+        len = 6;
+        if (health_get(h, "rpm", 0) == 1) {
+            p[len++] = 0x11;
+        } else if (health_get(h, "used", 256) <= 255) {
+            p[len++] = 0x30; /* Vendor-specific HDD lifetime */
+        }
+        break;
+    case 2:
+    case 3:
+        p[1] = 6; /* Total uncorrected errors */
+        p[3] = 8;
+        stq_be_p(p + 4, health_get(h, page == 2 ? "writeErrors" : "readErrors", 0));
+        len = 12;
+        break;
+    case 0xd:
+        p[3] = 2;
+        p[5] = temp;
+        len = 6;
+        break;
+    case 0xe:
+        p[1] = 4;
+        p[3] = 4;
+        stl_be_p(p + 4, health_get(h, "starts", 0));
+        p[9] = 6;
+        p[11] = 4;
+        stl_be_p(p + 12, health_get(h, "loads", 0));
+        len = 16;
+        break;
+    case 0x11:
+    case 0x30:
+        if ((page == 0x11) != (health_get(h, "rpm", 0) == 1) ||
+            (page == 0x30 && health_get(h, "used", 256) > 255)) {
+            return -1;
+        }
+        p[3] = 4;
+        p[7] = health_get(h, "used", 0);
+        len = 8;
+        break;
+    case 0x2f:
+        p[3] = 3;
+        p[4] = health_get(h, "failed", 0) ? 0x5d : 0;
+        p[6] = temp;
+        len = 7;
+        break;
+    default:
+        return -1;
+    }
+    stw_be_p(buf + 2, len);
+    return len + 4;
+}
+
+/* Read-only SAT bridge. Never forward guest CDBs to the host device. */
+static void sat_string(uint8_t *dst, const char *src, size_t len)
+{
+    strpadcpy((char *)dst, len, src, ' ');
+    for (size_t i = 0; i < len; i += 2) {
+        uint8_t tmp = dst[i];
+        dst[i] = dst[i + 1];
+        dst[i + 1] = tmp;
+    }
+}
+
+static int sat_health(SCSIDiskState *s, SCSIRequest *req, uint8_t *buf,
+                      StorageHealth *h)
+{
+    uint8_t *cdb = req->cmd.buf;
+    bool wide = cdb[0] == ATA_PASSTHROUGH_16;
+    uint8_t cmd = cdb[wide ? 14 : 9];
+    uint8_t feature = cdb[wide ? 4 : 3];
+    uint64_t sectors;
+
+    if (health_get(h, "sat", 0) != 1 || req->cmd.mode == SCSI_XFER_TO_DEV) {
+        return -1;
+    }
+    if (cmd == 0xec) {
+        blk_get_geometry(s->qdev.conf.blk, &sectors);
+        stw_le_p(buf, 0x0040);
+        sat_string(buf + 20, s->serial ?: "QEMU", 20);
+        sat_string(buf + 46, "1.0", 8);
+        sat_string(buf + 54, s->product, 40);
+        stw_le_p(buf + 98, 0x200);
+        stl_le_p(buf + 120, MIN(sectors, 0xfffffff));
+        stw_le_p(buf + 160, 0x7e0);
+        stw_le_p(buf + 164, 1);
+        stw_le_p(buf + 166, 0x4400);
+        stw_le_p(buf + 170, 1);
+        stw_le_p(buf + 172, 0x400);
+        stw_le_p(buf + 174, 0x4000);
+        stq_le_p(buf + 200, sectors);
+        stw_le_p(buf + 434, health_get(h, "rpm", 0));
+        return 512;
+    }
+    if (cmd != 0xb0) {
+        return -1;
+    }
+    if (feature == 0xda) {
+        bool failed = health_get(h, "failed", 0);
+
+        if (cdb[2] & 0x20) {
+            /* ATA Return Descriptor for SMART RETURN STATUS. */
+            uint8_t sense[] = { 0x72, 1, 0, 0x1d, 0, 0, 0, 14,
+                                9, 12, 0, 0, 0, 0, 0, 0, 0,
+                                failed ? 0xf4 : 0x4f, 0,
+                                failed ? 0x2c : 0xc2, 0, 0x50 };
+
+            memcpy(req->sense, sense, sizeof(sense));
+            req->sense_len = sizeof(sense);
+            scsi_req_complete(req, CHECK_CONDITION);
+            return 0;
+        }
+        return 1;
+    }
+    if (feature != 0xd0 && feature != 0xd1) {
+        return -1;
+    }
+    health_ata(h, buf, feature == 0xd1);
+    if (feature == 0xd0) {
+        buf[368] = 3;
+    }
+    for (int i = 0; i < 511; i++) {
+        buf[511] -= buf[i];
+    }
+    return 512;
+}
+
 static int scsi_disk_emulate_vpd_page(SCSIRequest *req, uint8_t *outbuf)
 {
     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
@@ -787,8 +934,7 @@ static int scsi_disk_emulate_vpd_page(SCSIRequest *req, uint8_t *outbuf)
     case 0xb1: /* block device characteristics */
     {
         buflen = 0x40;
-        outbuf[4] = (s->rotation_rate >> 8) & 0xff;
-        outbuf[5] = s->rotation_rate & 0xff;
+        stw_be_p(outbuf + 4, health_get(scsi_health(s), "rpm", s->rotation_rate));
         outbuf[6] = 0; /* PRODUCT TYPE */
         outbuf[7] = 0; /* WABEREQ | WACEREQ | NOMINAL FORM FACTOR */
         outbuf[8] = 0; /* VBULS */
@@ -1144,6 +1290,13 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
     uint8_t *p = *p_outbuf + 2;
     int length;
 
+    if (page == 0x1c && scsi_health(s)) {
+        (*p_outbuf)[0] = page;
+        (*p_outbuf)[1] = 10;
+        p[1] = page_control == 1 ? 0 : 6;
+        *p_outbuf += 12;
+        return 12;
+    }
     assert(page < ARRAY_SIZE(mode_sense_valid));
     if ((mode_sense_valid[page] & (1 << s->qdev.type)) == 0) {
         return -1;
@@ -2063,6 +2216,22 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
     switch (req->cmd.buf[0]) {
     case TEST_UNIT_READY:
         assert(blk_is_available(s->qdev.conf.blk));
+        break;
+    case LOG_SENSE:
+        if (!scsi_health(s) || buf[3] ||
+            health_log(scsi_health(s), buf[2] & 0x3f, outbuf) < 0) {
+            goto illegal_request;
+        }
+        break;
+    case ATA_PASSTHROUGH_12:
+    case ATA_PASSTHROUGH_16:
+        buflen = sat_health(s, req, outbuf, scsi_health(s));
+        if (buflen < 0) {
+            goto illegal_request;
+        }
+        if (buflen == 0) {
+            return 0;
+        }
         break;
     case INQUIRY:
         buflen = scsi_disk_emulate_inquiry(req, outbuf);
@@ -3325,6 +3494,7 @@ static void scsi_hd_class_initfn(ObjectClass *klass, const void *data)
 static const TypeInfo scsi_hd_info = {
     .name          = "scsi-hd",
     .parent        = TYPE_SCSI_DISK_BASE,
+    .instance_init = storage_health_init,
     .class_init    = scsi_hd_class_initfn,
 };
 

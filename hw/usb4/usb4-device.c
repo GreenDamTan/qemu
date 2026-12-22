@@ -45,6 +45,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/block/storage-health.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/module.h"
@@ -821,6 +822,7 @@ static const TypeInfo usb4_device_types[] = {
         .name = TYPE_USB4_DEVICE,
         .parent = TYPE_DEVICE,
         .instance_size = sizeof(USB4Device),
+        .instance_init = storage_health_init,
         .class_init = usb4_device_class_init,
     },
 };

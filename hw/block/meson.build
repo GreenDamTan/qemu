@@ -1,5 +1,6 @@
 system_ss.add(files(
   'block.c',
+  'storage-health.c',
   'cdrom.c',
   'hd-geometry.c'
 ))

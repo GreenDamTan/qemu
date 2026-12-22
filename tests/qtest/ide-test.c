@@ -691,6 +691,40 @@ static void test_specify(void)
     free_pci_device(dev);
 }
 
+static void test_health(void)
+{
+    QTestState *qts = ide_test_start(
+        "-drive file=%s,if=none,id=d,format=raw "
+        "-device ide-hd,id=health,drive=d,storage-health=a:5:3:94:90:12:123",
+        tmp_path[0]);
+    QPCIBar dma, bar;
+    QPCIDevice *dev = get_pci_device(qts, &dma, &bar);
+
+    for (int i = 0; i < 3; i++) {
+        uint8_t page[512], sum = 0;
+
+        if (i == 2) {
+            qtest_qmp_assert_success(qts,
+                "{'execute':'qom-set','arguments':{'path':'health',"
+                "'property':'storage-health','value':'a:9:2:98:91:0:456'}}");
+        }
+        qpci_io_writeb(dev, bar, reg_device, 0);
+        qpci_io_writeb(dev, bar, reg_lba_middle, 0x4f);
+        qpci_io_writeb(dev, bar, reg_lba_high, 0xc2);
+        qpci_io_writeb(dev, bar, reg_feature, i == 1 ? 0xd1 : 0xd0);
+        qpci_io_writeb(dev, bar, reg_command, 0xb0);
+        for (int j = 0; j < 512; j += 2) {
+            stw_le_p(page + j, qpci_io_readw(dev, bar, reg_data));
+            sum += page[j] + page[j + 1];
+        }
+        g_assert_cmpuint(sum, ==, 0);
+        g_assert_cmpuint(page[2], ==, i == 2 ? 9 : 5);
+        g_assert_cmpuint(lduw_le_p(page + (i == 1 ? 3 : 7)), ==,
+                         i == 1 ? 12 : (i == 2 ? 456 : 123));
+    }
+    ide_test_quit(qts);
+}
+
 static void test_identify(void)
 {
     QTestState *qts;
@@ -1211,6 +1245,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ide/read_native", test_specify);
 
     qtest_add_func("/ide/identify", test_identify);
+    qtest_add_func("/ide/health", test_health);
 
     qtest_add_func("/ide/diagnostic", test_diagnostic);
 

@@ -197,6 +197,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
+#include "hw/block/storage-health.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
@@ -5246,6 +5247,8 @@ static uint16_t nvme_smart_info(NvmeCtrl *n, uint8_t rae, uint32_t buf_len,
     uint32_t nsid = le32_to_cpu(req->cmd.nsid);
     struct nvme_stats stats = { 0 };
     NvmeSmartLog smart = { 0 };
+    StorageHealth *h = storage_health(n->health_source ?
+        object_resolve_path(n->health_source, NULL) : OBJECT(n));
     uint32_t trans_len;
     NvmeNamespace *ns;
     time_t current_ms;
@@ -5294,6 +5297,33 @@ static uint16_t nvme_smart_info(NvmeCtrl *n, uint8_t rae, uint32_t buf_len,
     current_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
     smart.power_on_hours[0] =
         cpu_to_le64((((current_ms - n->starttime_ms) / 1000) / 60) / 60);
+    if (h) {
+        smart.critical_warning = health_get(h, "warning", smart.critical_warning);
+        smart.temperature = cpu_to_le16(health_get(h, "kelvin", n->temperature));
+        smart.available_spare = health_get(h, "spare", 0);
+        smart.available_spare_threshold = health_get(h, "threshold", 0);
+        smart.percentage_used = health_get(h, "used", 0);
+        smart.data_units_read[0] = cpu_to_le64(health_get(h, "read",
+            le64_to_cpu(smart.data_units_read[0])));
+        smart.data_units_written[0] = cpu_to_le64(health_get(h, "written",
+            le64_to_cpu(smart.data_units_written[0])));
+        smart.host_read_commands[0] = cpu_to_le64(health_get(h, "reads",
+            le64_to_cpu(smart.host_read_commands[0])));
+        smart.host_write_commands[0] = cpu_to_le64(health_get(h, "writes",
+            le64_to_cpu(smart.host_write_commands[0])));
+        smart.controller_busy_time[0] = cpu_to_le64(health_get(h, "busy",
+            le64_to_cpu(smart.controller_busy_time[0])));
+        smart.power_cycles[0] = cpu_to_le64(health_get(h, "cycles",
+            le64_to_cpu(smart.power_cycles[0])));
+        smart.power_on_hours[0] = cpu_to_le64(health_get(h, "hours",
+            le64_to_cpu(smart.power_on_hours[0])));
+        smart.unsafe_shutdowns[0] = cpu_to_le64(health_get(h, "unsafe",
+            le64_to_cpu(smart.unsafe_shutdowns[0])));
+        smart.media_errors[0] = cpu_to_le64(health_get(h, "errors",
+            le64_to_cpu(smart.media_errors[0])));
+        smart.number_of_error_log_entries[0] = cpu_to_le64(health_get(h, "entries",
+            le64_to_cpu(smart.number_of_error_log_entries[0])));
+    }
 
     if (!rae) {
         nvme_clear_events(n, NVME_AER_TYPE_SMART);
@@ -10263,6 +10293,7 @@ static void nvme_exit(PCIDevice *pci_dev)
 }
 
 static const Property nvme_props[] = {
+    DEFINE_PROP_STRING("x-health-source", NvmeCtrl, health_source),
     DEFINE_BLOCK_PROPERTIES(NvmeCtrl, namespace.blkconf),
     DEFINE_PROP_LINK("pmrdev", NvmeCtrl, pmr.dev, TYPE_MEMORY_BACKEND,
                      HostMemoryBackend *),
@@ -11131,6 +11162,8 @@ static void nvme_class_init(ObjectClass *oc, const void *data)
 static void nvme_instance_init(Object *obj)
 {
     NvmeCtrl *n = NVME(obj);
+
+    storage_health_init(obj);
 
     device_add_bootindex_property(obj, &n->namespace.blkconf.bootindex,
                                   "bootindex", "/namespace@1,0",
