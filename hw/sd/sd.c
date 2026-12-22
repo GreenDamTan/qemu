@@ -33,6 +33,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/block/storage-health.h"
 #include "qemu/units.h"
 #include "qemu/cutils.h"
 #include "qemu/bswap.h"
@@ -1833,6 +1834,13 @@ static sd_rsp_type_t emmc_cmd_SEND_EXT_CSD(SDState *sd, SDRequest req)
         return sd_invalid_state_for_cmd(sd, req);
     }
 
+    /* Linux reads the lifetime fields starting at EXT_CSD revision 7. */
+    StorageHealth *h = storage_health(OBJECT(sd));
+
+    sd->ext_csd[EXT_CSD_REV] = h ? 7 : 5;
+    sd->ext_csd[267] = health_get(h, "eol", 0);
+    sd->ext_csd[268] = health_get(h, "lifeA", 0);
+    sd->ext_csd[269] = health_get(h, "lifeB", 0);
     return sd_cmd_to_sendingdata(sd, req, sd_req_get_address(sd, req),
                                  sd->ext_csd, sizeof(sd->ext_csd));
 }
@@ -3250,6 +3258,7 @@ static const TypeInfo sd_types[] = {
     {
         .name           = TYPE_EMMC,
         .parent         = TYPE_SDMMC_COMMON,
+        .instance_init = storage_health_init,
         .class_init     = emmc_class_init,
     },
 };

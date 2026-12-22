@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/block/storage-health.h"
 #include "qapi/error.h"
 #include "qapi/qapi-types-block.h"
 #include "qemu/error-report.h"
@@ -213,6 +214,7 @@ static const TypeInfo ide_hd_info = {
     .name          = "ide-hd",
     .parent        = TYPE_IDE_DEVICE,
     .instance_size = sizeof(IDEDrive),
+    .instance_init = storage_health_init,
     .class_init    = ide_hd_class_init,
 };
 

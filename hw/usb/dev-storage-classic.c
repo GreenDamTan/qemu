@@ -8,6 +8,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/block/storage-health.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "hw/usb/usb.h"
@@ -122,6 +123,7 @@ out:
 
 static void usb_msd_instance_init(Object *obj)
 {
+    storage_health_init(obj);
     object_property_add(obj, "bootindex", "int32",
                         usb_msd_get_bootindex,
                         usb_msd_set_bootindex, NULL, NULL);
