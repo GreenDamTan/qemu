@@ -635,6 +635,9 @@ static bool ts_set_nvme_identity(USB4TunnelSlot *ts, DeviceState *nvme,
     return object_property_set_str(obj, "serial",
                                    serial && *serial ? serial : "USB4EMU0001",
                                    errp) &&
+           (!ts->up_dev_path ||
+            object_property_set_str(obj, "x-health-source",
+                                    ts->up_dev_path, errp)) &&
            (!ts->up_nvme_model ||
             object_property_set_str(obj, "model", ts->up_nvme_model, errp)) &&
            (!ts->up_nvme_firmware ||
