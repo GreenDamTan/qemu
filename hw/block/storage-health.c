@@ -32,10 +32,13 @@ struct StorageHealth {
     unsigned count;
 };
 
+static void health_read(Object *obj, Visitor *v, const char *name,
+                        void *opaque, Error **errp);
+
 StorageHealth *storage_health(Object *obj)
 {
     ObjectProperty *p = obj ? object_property_find(obj, "storage-health") : NULL;
-    StorageHealth *h = p ? p->opaque : NULL;
+    StorageHealth *h = p && p->get == health_read ? p->opaque : NULL;
 
     return h && h->spec ? h : NULL;
 }
@@ -63,7 +66,8 @@ static void health_read(Object *obj, Visitor *v, const char *name,
                         void *opaque, Error **errp)
 {
     StorageHealth *h = opaque;
-    char *str = h->spec ?: "";
+    char empty[] = "";
+    char *str = h->spec ?: empty;
 
     visit_type_str(v, name, &str, errp);
 }

@@ -714,6 +714,7 @@ static int health_log(StorageHealth *h, uint8_t page, uint8_t *buf)
             return -1;
         }
         p[3] = 4;
+        p[1] = 1; /* Percentage used endurance indicator */
         p[7] = health_get(h, "used", 0);
         len = 8;
         break;
@@ -778,11 +779,10 @@ static int sat_health(SCSIDiskState *s, SCSIRequest *req, uint8_t *buf,
         bool failed = health_get(h, "failed", 0);
 
         if (cdb[2] & 0x20) {
-            /* ATA Return Descriptor for SMART RETURN STATUS. */
-            uint8_t sense[] = { 0x72, 1, 0, 0x1d, 0, 0, 0, 14,
-                                9, 12, 0, 0, 0, 0, 0, 0, 0,
-                                failed ? 0xf4 : 0x4f, 0,
-                                failed ? 0x2c : 0xc2, 0, 0x50 };
+            /* SAT-2 fixed sense fits USB BOT's 18-byte REQUEST SENSE. */
+            uint8_t sense[18] = { 0xf0, 0, 1, 0, 0x50, 0, 0, 10, 0, 0,
+                                  failed ? 0xf4 : 0x4f, failed ? 0x2c : 0xc2,
+                                  0, 0x1d };
 
             memcpy(req->sense, sense, sizeof(sense));
             req->sense_len = sizeof(sense);
