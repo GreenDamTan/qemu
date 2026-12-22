@@ -695,7 +695,7 @@ static void test_health(void)
 {
     QTestState *qts = ide_test_start(
         "-drive file=%s,if=none,id=d,format=raw "
-        "-device ide-hd,id=health,drive=d,storage-health=a:5:3:94:90:12:123",
+        "-device ide-hd,bus=ide.0,unit=0,id=health,drive=d,storage-health=a:5:3:94:90:12:123",
         tmp_path[0]);
     QPCIBar dma, bar;
     QPCIDevice *dev = get_pci_device(qts, &dma, &bar);
@@ -713,6 +713,7 @@ static void test_health(void)
         qpci_io_writeb(dev, bar, reg_lba_high, 0xc2);
         qpci_io_writeb(dev, bar, reg_feature, i == 1 ? 0xd1 : 0xd0);
         qpci_io_writeb(dev, bar, reg_command, 0xb0);
+        assert_bit_set(qpci_io_readb(dev, bar, reg_status), DRQ);
         for (int j = 0; j < 512; j += 2) {
             stw_le_p(page + j, qpci_io_readw(dev, bar, reg_data));
             sum += page[j] + page[j + 1];

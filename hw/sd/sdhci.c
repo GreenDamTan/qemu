@@ -346,6 +346,13 @@ static void sdhci_send_command(SDHCIState *s)
     request.cmd = s->cmdreg >> 8;
     request.arg = s->argument;
 
+    /* In v3 Auto CMD23 mode the SDMA address register holds Argument 2. */
+    if ((s->trnmod & (SDHC_TRNS_ACMD12 | SDHC_TRNS_ACMD23)) == SDHC_TRNS_ACMD23 &&
+        (request.cmd == 18 || request.cmd == 25)) {
+        SDRequest count = { .cmd = 23, .arg = s->sdmasysad };
+
+        sdbus_do_command(&s->sdbus, &count, response, sizeof(response));
+    }
     trace_sdhci_send_command(request.cmd, request.arg);
     rlen = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
 
@@ -1245,7 +1252,8 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
             mask |= 0xffff;
         }
 
-        MASKED_WRITE(s->trnmod, mask, value & SDHC_TRNMOD_MASK);
+        MASKED_WRITE(s->trnmod, mask, value & (SDHC_TRNMOD_MASK |
+                     (s->sd_spec_version >= 3 ? SDHC_TRNS_ACMD23 : 0)));
         MASKED_WRITE(s->cmdreg, mask >> 16, value >> 16);
 
         /* Writing to the upper byte of CMDREG triggers SD command generation */
