@@ -1,8 +1,11 @@
 hw_usb_modules = {}
 
+if host_os == 'linux'
+  system_ss.add(when: 'CONFIG_USB', if_true: files('dev-rtw88-bt.c'))
+endif
+
 # usb subsystem core
 system_ss.add(when: 'CONFIG_USB', if_true: files(
-  'dev-rtw88-bt.c',
   'bus.c',
   'combined-packet.c',
   'core.c',
