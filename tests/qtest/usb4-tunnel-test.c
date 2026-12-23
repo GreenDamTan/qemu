@@ -1227,6 +1227,37 @@ static void assert_dock_namespace(QTestState *qts, bool present)
             present ? "attached" : "detached");
 }
 
+static void test_dock_pcie(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine q35 "
+        "-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off "
+        "-device usb4-tunnel-port,id=tp0,bus=pcie.0,addr=0x3,chassis=1 "
+        "-device usb4-host,id=u4,bus=pcie.0,addr=0x4,tunnel-port=tp0,"
+        "preos-cm=on "
+        "-global usb4-tunnel-port.settle-ms=100 "
+        "-device usb4-device,id=dock0,bus=u4.0,dock=on,downstream-ports=3,"
+        "x-pcie-slot1='[{\"id\":\"card0.0\",,\"host\":\"test\"},,"
+        "{\"id\":\"card0.1\",,\"host\":\"test\"}]',"
+        "x-pcie-slot2='[{\"id\":\"card1\",,\"host\":\"test\"}]'");
+
+    for (int i = 0; i < 2; i++) {
+        g_assert_true(peripheral_exists(qts, "card0.0"));
+        g_assert_true(peripheral_exists(qts, "card0.1"));
+        g_assert_true(peripheral_exists(qts, "card1"));
+        set_tunnel(qts, "surprise");
+        wait_stage(qts, "removed");
+        g_assert_false(peripheral_exists(qts, "card0.0"));
+        g_assert_false(peripheral_exists(qts, "card0.1"));
+        g_assert_false(peripheral_exists(qts, "card1"));
+        set_tunnel(qts, "up");
+        qtest_clock_step(qts, 1000 * 1000 * 1000);
+        wait_stage(qts, "inserted");
+    }
+    g_assert_true(peripheral_exists(qts, "card1"));
+    qtest_quit(qts);
+}
+
 static void test_dock_nvme_connection(void)
 {
     QTestState *qts = qtest_init(
@@ -2190,6 +2221,7 @@ int main(int argc, char **argv)
     qtest_add_func("/usb4-tunnel-port/poweron-cc", test_slot_poweron_cc);
     qtest_add_func("/usb4-tunnel-bridge/disable-deferred",
                    test_bridge_disable_deferred);
+    qtest_add_func("/usb4-tunnel-port/dock-pcie", test_dock_pcie);
     qtest_add_func("/usb4-tunnel-port/dock", test_dock);
     qtest_add_func("/usb4-tunnel-port/dock-nvme-connection",
                    test_dock_nvme_connection);

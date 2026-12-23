@@ -56,6 +56,12 @@
 #include "system/block-backend.h"
 #include "block/block-global-state.h"
 #include "system/system.h"
+#include "system/qtest.h"
+#include "system/runstate.h"
+#include "qemu/id.h"
+#include "qobject/qdict.h"
+#include "qobject/qlist.h"
+#include "qobject/qjson.h"
 #include "usb4-tunnel-slot.h"
 #include "usb4-harness.h"
 #include "trace.h"
@@ -646,6 +652,89 @@ static bool ts_set_nvme_identity(USB4TunnelSlot *ts, DeviceState *nvme,
                                      errp));
 }
 
+/*
+ * One JSON array per internal PCIe slot. Each entry describes a function
+ * on the same card. The bridge owns the BDF and the device type. Keep
+ * the hostpci IDs stable across cable cycles, including multi-function
+ * suffixes, so management can verify the complete card after insertion.
+ */
+static bool ts_build_card(DeviceState *dp, const char *spec, Error **errp)
+{
+    static const char *const options[] = {
+        "host", "rombar", "romfile", "x-pci-vendor-id", "x-pci-device-id",
+        "x-pci-sub-vendor-id", "x-pci-sub-device-id", NULL,
+    };
+    QObject *obj = qobject_from_json(spec, errp);
+    g_autoptr(QList) functions = NULL;
+    const QListEntry *item;
+    unsigned fn = 0;
+
+    if (!obj) {
+        return false;
+    }
+    functions = qobject_to(QList, obj);
+    if (!functions) {
+        qobject_unref(obj);
+        error_setg(errp, "Expected JSON array of PCIe functions");
+        return false;
+    }
+    if (qlist_empty(functions) || qlist_size(functions) > 8) {
+        error_setg(errp, "Expected 1 to 8 PCIe functions per dock slot");
+        return false;
+    }
+    QLIST_FOREACH_ENTRY(functions, item) {
+        QDict *props = qobject_to(QDict, qlist_entry_obj(item));
+        const char *id = props ? qdict_get_try_str(props, "id") : NULL;
+        const char *host = props ? qdict_get_try_str(props, "host") : NULL;
+        const QDictEntry *it;
+        DeviceState *dev;
+        bool test;
+
+        if (!id || !id_wellformed(id) || !host || !*host) {
+            error_setg(errp, "Dock PCIe function needs id and host");
+            return false;
+        }
+        test = qtest_enabled() && !strcmp(host, "test");
+        dev = qdev_try_new(test ? "e1000e" : "vfio-pci");
+        if (!dev) {
+            error_setg(errp, "Dock requires VFIO PCI support");
+            return false;
+        }
+        dev->hotplugged = false;
+        if (!qdev_set_id(dev, g_strdup(id), errp) ||
+            !object_property_set_int(OBJECT(dev), "addr", fn, errp) ||
+            (fn == 0 && qlist_size(functions) > 1 &&
+             !object_property_set_bool(OBJECT(dev), "multifunction", true,
+                                       errp))) {
+            ts_drop_dev(dev);
+            return false;
+        }
+        for (it = qdict_first(props); it; it = qdict_next(props, it)) {
+            const char *key = qdict_entry_key(it);
+            const char *value = qdict_get_try_str(props, key);
+
+            if (!strcmp(key, "id") || (test && !strcmp(key, "host"))) {
+                continue;
+            }
+            if (!value || !g_strv_contains(options, key)) {
+                error_setg(errp, "Invalid dock PCIe property '%s'", key);
+                ts_drop_dev(dev);
+                return false;
+            }
+            if (!object_property_parse(OBJECT(dev), key, value, errp)) {
+                ts_drop_dev(dev);
+                return false;
+            }
+        }
+        if (!ts_realize_dev(dev, BUS(pci_bridge_get_sec_bus(PCI_BRIDGE(dp))),
+                            errp)) {
+            return false;
+        }
+        fn++;
+    }
+    return true;
+}
+
 static bool ts_build_switch(USB4TunnelSlot *ts, DeviceState *up,
                             const char *pfx, const char *drive,
                             const char *serial, bool cold, Error **errp)
@@ -727,6 +816,35 @@ static bool ts_build_switch(USB4TunnelSlot *ts, DeviceState *up,
         }
         if (i == 2) {
             xhci = ep;
+        }
+    }
+
+    /* Keep switch ports 3..5 available to USB4, even on TB3 docks. */
+    for (i = 0; ts->up_dock && i < 2; i++) {
+        g_autofree char *dsn = g_strdup_printf("%s-card%d", pfx, i + 1);
+        DeviceState *dp;
+        unsigned n = 6 + i;
+
+        if (!ts->up_pcie_slot[i]) {
+            continue;
+        }
+        dp = ts_new_dev(ts, "xio3130-downstream", dsn, PCI_DEVFN(n, 0),
+                        false, errp);
+        if (!dp) {
+            return false;
+        }
+        if (!object_property_set_uint(OBJECT(dp), "chassis", chassis, errp) ||
+            !object_property_set_uint(OBJECT(dp), "slot", slot0 + n + 1,
+                                      errp) ||
+            !object_property_set_uint(OBJECT(dp), "port", n, errp) ||
+            !object_property_set_bool(OBJECT(dp), "hotplug", false, errp)) {
+            ts_drop_dev(dp);
+            return false;
+        }
+        if (!ts_realize_dev(dp, sw_bus, errp) ||
+            !ts_build_card(dp, ts->up_pcie_slot[i], errp)) {
+            error_prepend(errp, "Dock PCIe slot %d: ", i + 1);
+            return false;
         }
     }
 
@@ -877,6 +995,17 @@ char *usb4_tunnel_slot_identity(USB4TunnelSlot *ts)
         ts->up_nic_netdev ? ts->up_nic_netdev : "",
         ts->up_usb_drive ? ts->up_usb_drive : "", ts->up_ndfp);
 
+    for (unsigned i = 0; i < 2; i++) {
+        const char *card = ts->up_pcie_slot[i];
+
+        if (card) {
+            char *old = base;
+
+            base = g_strdup_printf("%s;card%u=%zu:%s", old, i, strlen(card),
+                                   card);
+            g_free(old);
+        }
+    }
     if (ts->up_nvme_model || ts->up_nvme_firmware ||
         ts->up_nvme_use_intel_id != ON_OFF_AUTO_AUTO) {
         const char *model = ts->up_nvme_model ? ts->up_nvme_model : "";
@@ -1203,6 +1332,24 @@ static TsInsertResult ts_insert(USB4TunnelSlot *ts, bool cold)
         }
         trace_usb4_tp_switch(name, gen, dock, ts->up_ndfp);
         if (!ts_build_switch(ts, dev, suffix, drive, serial, cold, &err)) {
+            if (ts->up_pcie_slot[0] || ts->up_pcie_slot[1]) {
+                /*
+                 * A startup assignment must fail with its VM, not silently
+                 * boot without the reserved card. A later device or system
+                 * reset must never terminate the running VM.
+                 */
+                if (cold && runstate_check(RUN_STATE_PRELAUNCH)) {
+                    error_propagate(&error_fatal, err);
+                }
+                /* Never expose a partially populated multi-function card. */
+                if (cold) {
+                    ts_remove_slot_devices(ts);
+                } else {
+                    ts_surprise_remove(ts);
+                }
+                ts->dismissed = true;
+                goto failed;
+            }
             /*
              * The switch is already announced. Keep the partial dock (it
              * goes away with the switch on tunnel down), report the error.
@@ -1532,6 +1679,10 @@ static void ts_take_device(USB4TunnelSlot *ts, USB4Device *dev)
     g_free(ts->up_nic_netdev);
     g_free(ts->up_usb_drive);
     ts->up_dock = usb4_device_dock(dev);
+    for (unsigned i = 0; i < 2; i++) {
+        g_free(ts->up_pcie_slot[i]);
+        ts->up_pcie_slot[i] = g_strdup(usb4_device_pcie_slot(dev, i));
+    }
     ts->up_dock_nvme_hotplug = usb4_device_dock_nvme_hotplug(dev);
     ts->up_nvme_disconnected = usb4_device_nvme_disconnected(dev);
     /*
@@ -1848,6 +1999,12 @@ void usb4_tunnel_slot_unrealize(USB4TunnelSlot *ts)
     g_ptr_array_free(ts->ns_devs, true);
     g_ptr_array_free(ts->ns_dead, true);
     ts->ns_devs = ts->ns_dead = NULL;
+    /*
+     * A nested VFIO function may still have a reference until the next
+     * RCU grace period. Unregister DMA mappings before dropping its bus,
+     * as for other hot-removable PCI host bridges.
+     */
+    address_space_remove_listeners(&ts->gate_as);
     address_space_destroy(&ts->gate_as);
     ts_ones_release(ts);
     g_free(ts->up_drive);
@@ -1858,6 +2015,8 @@ void usb4_tunnel_slot_unrealize(USB4TunnelSlot *ts)
     g_free(ts->up_nic_netdev);
     g_free(ts->up_usb_drive);
     g_free(ts->up_dev_path);
+    g_free(ts->up_pcie_slot[0]);
+    g_free(ts->up_pcie_slot[1]);
     g_free(ts->ep_dev_path);
     ts->ep_dev_path = NULL;
 }
