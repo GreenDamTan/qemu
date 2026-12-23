@@ -163,6 +163,14 @@ class WirelessTest(QemuSystemTest):
 
         for radio, count in zip(radios, (12, 12, 6)):
             self.assertEqual(len(read(radio)), count)
+        bt = dict(path='/machine/peripheral/bt-wlan0', property='sensor')
+        self.assertEqual(read(bt), {'battery': 85, 'temperature': 2350})
+        changed = {'battery': 0, 'temperature': -4000}
+        self.vm.cmd('qom-set', value=json.dumps(changed), **bt)
+        for key, value in [('battery', 101), ('temperature', 12501)]:
+            result = self.vm.qmp('qom-set', **bt,
+                                 value=json.dumps({**changed, key: value}))
+            self.assertIn('error', result)
         original = read(radios[0])
         edited = read(radios[0])
         edited[0].update(ssid='测试', rssi=-100)
@@ -174,6 +182,7 @@ class WirelessTest(QemuSystemTest):
             self.assertIn('error', result)
         self.vm.cmd('system_reset')
         self.vm.event_wait('RESET')
+        self.assertEqual(read(bt), changed)
         self.assertEqual(read(radios[0]), edited)
         self.assertEqual(read(radios[1]), original)
         self.vm.cmd('qom-set', value=json.dumps(original), **radios[0])
