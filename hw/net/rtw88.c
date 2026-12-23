@@ -19,6 +19,8 @@
 #include "hw/sd/sd.h"
 #include "hw/usb/usb.h"
 #include "../usb/desc.h"
+#include "qemu/main-loop.h"
+#include "qemu/sockets.h"
 #include "net/eth.h"
 #include "qemu/cutils.h"
 #include "qemu/timer.h"
@@ -28,12 +30,14 @@
 #include "qobject/qstring.h"
 
 #define RTW_MAX_AP 32
+#define RTW_DEFAULT_PASSWORD "password12345"
 typedef enum Security {
     OPEN_AP, WEP_AP, WPA_AP, WPA2_AP, WPA3_AP, MIXED_AP, SECURITY_COUNT
 } Security;
 
 typedef struct AccessPoint {
     char ssid[33];
+    char password[64];
     uint8_t mac[6];
     int channel;
     int signal;
@@ -79,7 +83,12 @@ typedef struct Rtw88 {
     uint8_t bssid[6], station[6];
     uint16_t tag, seq;
     Environment air;
-    bool irq;
+    bool irq, authorized;
+    uint64_t rxpn;
+    uint8_t cam[4][32];
+    uint8_t rx_cipher;
+    int auth_fd;
+    int64_t next_start;
     uint8_t regs[0x10000];
     uint8_t dbi[4096];
     uint8_t efuse[64];
@@ -120,9 +129,12 @@ static bool single_band(const Rtw88 *s)
     return s->id == 0xd723 || s->id == 0xb703 || s->id == 0xb723;
 }
 
+static void rtw_auth_close(Rtw88 *s);
+
 static void rtw_reset(DeviceState *dev)
 {
     Rtw88 *s = radio(OBJECT(dev));
+    rtw_auth_close(s);
     g_queue_clear_full(&s->incoming, (GDestroyNotify)g_byte_array_unref);
     timer_del(s->beacon);
     timer_del(s->tune);
@@ -135,6 +147,7 @@ static void rtw_reset(DeviceState *dev)
     s->tag = 0;
     s->irq = false;
     memset(s->bssid, 0, 6);
+    memset(s->cam, 0, sizeof(s->cam));
     memset(s->dbi, 0, sizeof(s->dbi));
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[6] = 2;
@@ -195,6 +208,10 @@ static void rtw_rx(Rtw88 *s, const uint8_t *pkt, size_t len, int channel,
 
     if (channel) {
         stl_le_p(hdr, len | (4 << 16) | (1 << 26) | (1 << 27));
+        if (len > 2 && (pkt[1] & 0x40)) {
+            hdr[2] |= s->rx_cipher << 4;
+            hdr[3] &= ~8;
+        }
         hdr[12] = 4;
         hdr[24] = 1;
         hdr[25] = hdr[26] = 110 + signal;
@@ -279,6 +296,8 @@ static void default_air(Environment *air)
         g_autofree char *mode = g_ascii_strup(security_names[i % 6], -1);
 
         ap->security = i % 6;
+        pstrcpy(ap->password, sizeof(ap->password),
+                RTW_DEFAULT_PASSWORD);
         ap->channel = channels[i];
         ap->signal = -30 - 5 * i;
         ap->mac[0] = 2;
@@ -377,6 +396,19 @@ static void set_air(Object *obj, const char *str, Error **errp)
             error_setg(errp, "Unknown security mode %s", sec);
             return;
         }
+        const char *pw = qdict_get_try_str(d, "password");
+        if (ap->security != OPEN_AP) {
+            if (!pw) {
+                pw = RTW_DEFAULT_PASSWORD;
+            }
+            size_t n = strlen(pw);
+            if (strpbrk(pw, "\r\n") || n > 63 ||
+                (ap->security == WEP_AP ? (n != 5 && n != 13) : n < 8)) {
+                error_setg(errp, "Invalid hotspot password at %u", air.count);
+                return;
+            }
+            pstrcpy(ap->password, sizeof(ap->password), pw);
+        }
         pstrcpy(ap->ssid, sizeof(ap->ssid), ssid);
         ap->channel = ch;
         ap->signal = signal;
@@ -396,6 +428,7 @@ static void set_air(Object *obj, const char *str, Error **errp)
             if (!memcmp(next->mac, old->mac, 6) &&
                 !strcmp(next->ssid, old->ssid) &&
                 next->security == old->security &&
+                !strcmp(next->password, old->password) &&
                 next->channel == old->channel) {
                 keep = true;
                 break;
@@ -418,6 +451,7 @@ static void set_air(Object *obj, const char *str, Error **errp)
             rtw_rx(s, deauth, sizeof(deauth), old->channel, old->signal);
             rtw_rx(s, lost, sizeof(lost), 0, 0);
             rtw_irq(s);
+            rtw_auth_close(s);
             timer_del(s->beacon);
             memset(s->bssid, 0, 6);
         }
@@ -426,13 +460,31 @@ static void set_air(Object *obj, const char *str, Error **errp)
     s->air = air;
 }
 
+static void set_air_file(Object *obj, const char *file, Error **errp)
+{
+    g_autofree char *text = NULL;
+    g_autoptr(GError) error = NULL;
+    gsize len;
+
+    if (!g_file_get_contents(file, &text, &len, &error)) {
+        error_setg(errp, "Cannot read wireless configuration: %s",
+                   error->message);
+        return;
+    }
+    if (len > 65536) {
+        error_setg(errp, "Wireless configuration exceeds 64 KiB");
+        return;
+    }
+    set_air(obj, text, errp);
+}
+
 static size_t beacon_ies(uint8_t *p, const AccessPoint *ap, bool probe)
 {
     static const uint8_t rates[] = { 0x82, 0x84, 0x8b, 0x96, 12, 24, 48, 108 };
     static const uint8_t rates5[] = { 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108 };
     static const uint8_t wpa[] = {
-        221, 22, 0, 80, 242, 1, 1, 0, 0, 80, 242, 2,
-        1, 0, 0, 80, 242, 2, 1, 0, 0, 80, 242, 2
+        221, 22, 0, 80, 242, 1, 1, 0, 0, 80, 242, 4,
+        1, 0, 0, 80, 242, 4, 1, 0, 0, 80, 242, 2
     };
     static const uint8_t rsn[] = {
         48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0,
@@ -556,7 +608,7 @@ static ssize_t rtw_receive(NetClientState *nc, const uint8_t *frame, size_t len)
     AccessPoint *ap = rtw_find_ap(s, s->bssid);
     uint8_t pkt[2400] = { 8, 2 };
 
-    if (!ap || ap->security != OPEN_AP || len < 14 ||
+    if (!ap || (ap->security != OPEN_AP && !s->authorized) || len < 14 ||
         len > sizeof(pkt) - 22 ||
         (!(frame[0] & 1) && memcmp(frame, s->station, 6))) {
         return len;
@@ -567,7 +619,34 @@ static ssize_t rtw_receive(NetClientState *nc, const uint8_t *frame, size_t len)
     stw_le_p(pkt + 22, s->seq++ << 4);
     memcpy(pkt + 24, llc_hdr, sizeof(llc_hdr));
     memcpy(pkt + 30, frame + 12, len - 12);
-    rtw_rx(s, pkt, len + 22, ap->channel, ap->signal);
+    if (ap->security != OPEN_AP) {
+        if (ap->security == WEP_AP) {
+            if (len + 30 > sizeof(pkt)) {
+                return len;
+            }
+            pkt[1] |= 0x40;
+            memmove(pkt + 28, pkt + 24, len - 6);
+            stl_le_p(pkt + 24, ++s->rxpn & 0xffffff);
+            s->rx_cipher = strlen(ap->password) == 5 ? 1 : 5;
+            rtw_rx(s, pkt, len + 30, ap->channel, ap->signal);
+            rtw_irq(s);
+            return len;
+        }
+        s->rx_cipher = 4;
+        if (len + 38 > sizeof(pkt)) {
+            return len;
+        }
+        pkt[1] |= 0x40;
+        uint64_t pn = ++s->rxpn;
+        memmove(pkt + 32, pkt + 24, len - 6);
+        stw_le_p(pkt + 24, pn);
+        pkt[26] = 0;
+        pkt[27] = 0x20 | ((frame[0] & 1) ? 0x40 : 0);
+        stl_le_p(pkt + 28, pn >> 16);
+        rtw_rx(s, pkt, len + 38, ap->channel, ap->signal);
+    } else {
+        rtw_rx(s, pkt, len + 22, ap->channel, ap->signal);
+    }
     rtw_irq(s);
     return len;
 }
@@ -577,6 +656,156 @@ static NetClientInfo rtw_net = {
     .size = sizeof(NICState),
     .receive = rtw_receive,
 };
+
+static void rtw_auth_close(Rtw88 *s)
+{
+    if (s->auth_fd >= 0) {
+        qemu_set_fd_handler(s->auth_fd, NULL, NULL, NULL);
+        close(s->auth_fd);
+        s->auth_fd = -1;
+    }
+    s->authorized = false;
+    s->rxpn = 0;
+}
+
+static void rtw_auth_send(Rtw88 *s, uint8_t kind, const uint8_t *data,
+                          size_t length)
+{
+    uint8_t msg[4097];
+    if (s->auth_fd < 0 || length > sizeof(msg) - 7) {
+        return;
+    }
+    msg[0] = kind;
+    if (kind == 2) {
+        memcpy(msg + 1, s->station, 6);
+    }
+    unsigned off = kind == 2 ? 7 : 1;
+    memcpy(msg + off, data, length);
+    send(s->auth_fd, msg, off + length, MSG_NOSIGNAL);
+}
+
+static void rtw_auth_read(void *opaque)
+{
+    Rtw88 *s = opaque;
+    AccessPoint *ap = rtw_find_ap(s, s->bssid);
+    uint8_t buf[2400], rx[2450] = { 0 };
+    ssize_t size = recv(s->auth_fd, buf, sizeof(buf), 0);
+    size_t n = 0;
+
+    if (size < 0 && (errno == EAGAIN || errno == EINTR)) {
+        return;
+    }
+    if (size <= 0 || !ap) {
+        rtw_auth_close(s);
+        return;
+    }
+    if (buf[0] == 1 && size >= 25) {
+        memcpy(rx, buf + 1, size - 1);
+        n = size - 1;
+        rtw_auth_send(s, 3, rx, n);
+        if ((rx[0] == 0x10 || rx[0] == 0x30) && n == 30) {
+            n += beacon_ies(rx + n, ap, true);
+        }
+    } else if (buf[0] == 2 && size >= 5) {
+        rx[0] = 8;
+        rx[1] = 2;
+        memcpy(rx + 4, s->station, 6);
+        memcpy(rx + 10, ap->mac, 6);
+        memcpy(rx + 16, ap->mac, 6);
+        memcpy(rx + 24, llc_hdr, 6);
+        stw_be_p(rx + 30, 0x888e);
+        memcpy(rx + 32, buf + 1, size - 1);
+        n = size + 31;
+    } else if ((buf[0] == 4 || buf[0] == 5) && size == 7 &&
+               !memcmp(s->station, buf + 1, 6)) {
+        s->authorized = buf[0] == 4;
+        return;
+    }
+    if (n) {
+        stw_le_p(rx + 22, s->seq++ << 4);
+        rtw_rx(s, rx, n + 4, ap->channel, ap->signal);
+        rtw_irq(s);
+    }
+}
+
+static void rtw_auth_start(Rtw88 *s, AccessPoint *ap, const uint8_t *sta)
+{
+#if defined(__linux__) && GLIB_CHECK_VERSION(2, 68, 0)
+    int sock[2], dest = 3, cfg;
+    const char *args[] = {
+        "/usr/lib/kvm/rtw88-ap", "/proc/self/fd/0", NULL,
+    };
+    g_autofree char *mac = qemu_mac_strdup_printf(ap->mac);
+    g_autoptr(GString) text = g_string_new(NULL);
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    if (s->auth_fd >= 0 && !memcmp(s->station, sta, 6) &&
+        !memcmp(s->bssid, ap->mac, 6)) {
+        return;
+    }
+    if (now < s->next_start) {
+        return;
+    }
+    s->next_start = now + 500;
+    rtw_auth_close(s);
+    g_string_append_printf(text,
+        "driver=rtw88\ninterface=wifi\nbssid=%s\nhw_mode=%c\n"
+        "channel=%d\nssid2=", mac, ap->channel <= 14 ? 'g' : 'a', ap->channel);
+    for (unsigned i = 0; ap->ssid[i]; i++) {
+        g_string_append_printf(text, "%02x", (uint8_t)ap->ssid[i]);
+    }
+    g_string_append(text, "\n");
+    if (ap->security == WEP_AP) {
+        g_string_append(text, "wep_default_key=0\nwep_key0=");
+        for (unsigned i = 0; ap->password[i]; i++) {
+            g_string_append_printf(text, "%02x", (uint8_t)ap->password[i]);
+        }
+        g_string_append(text, "\n");
+    } else {
+        g_string_append_printf(text, "wpa_passphrase=%s\n", ap->password);
+        if (ap->security == WPA_AP) {
+            g_string_append(text, "wpa=1\nwpa_key_mgmt=WPA-PSK\n"
+                                  "wpa_pairwise=CCMP\n");
+        } else {
+            g_string_append(text, "wpa=2\nrsn_pairwise=CCMP\n");
+            if (ap->security == WPA3_AP) {
+                g_string_append(text, "wpa_key_mgmt=SAE\nieee80211w=2\n");
+            } else if (ap->security == MIXED_AP) {
+                g_string_append(text, "wpa_key_mgmt=WPA-PSK SAE\n"
+                                      "ieee80211w=1\n");
+            } else {
+                g_string_append(text, "wpa_key_mgmt=WPA-PSK\n");
+            }
+        }
+    }
+    cfg = memfd_create("rtw88-ap", MFD_CLOEXEC);
+    if (cfg < 0) {
+        return;
+    }
+    if (write(cfg, text->str, text->len) != text->len ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock)) {
+        close(cfg);
+        return;
+    }
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    bool ok = g_spawn_async_with_pipes_and_fds(NULL, args, NULL,
+        G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, cfg, -1, -1, &sock[1], &dest,
+        1, NULL, NULL, NULL, NULL, NULL);
+    close(cfg);
+    close(sock[1]);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    if (!ok) {
+        close(sock[0]);
+        return;
+    }
+    s->auth_fd = sock[0];
+    fcntl(sock[0], F_SETFL, O_NONBLOCK);
+    qemu_set_fd_handler(sock[0], rtw_auth_read, NULL, s);
+    memcpy(s->station, sta, 6);
+    memcpy(s->bssid, ap->mac, 6);
+    timer_mod(s->beacon, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
+#endif
+}
 
 static void rtw_frame(Rtw88 *s, const uint8_t *frame, size_t len)
 {
@@ -612,8 +841,48 @@ static void rtw_frame(Rtw88 *s, const uint8_t *frame, size_t len)
                            memcmp(ap->ssid, frame + 26, frame[25])))) {
             return;
         }
-    } else if (!ap || ap->security != OPEN_AP) {
+    } else if (!ap) {
         return;
+    } else if (ap->security != OPEN_AP) {
+        if (frame[0] == 0xb0 && len >= 30 && frame[26] == 1) {
+            rtw_auth_start(s, ap, frame + 10);
+        }
+        if (s->auth_fd < 0 || memcmp(s->station, frame + 10, 6) ||
+            memcmp(s->bssid, ap->mac, 6)) {
+            return;
+        }
+        if (frame[0] == 0xc0 || frame[0] == 0xa0) {
+            rtw_auth_close(s);
+            memset(s->bssid, 0, 6);
+            timer_del(s->beacon);
+            return;
+        }
+        if (!(frame[0] & 0x0c)) {
+            rtw_auth_send(s, 1, frame, len);
+            return;
+        }
+        unsigned off = frame[0] == 0x88 ? 26 : 24;
+        /* WPA group-key replies can already carry an IV before LLC. */
+        if (frame[1] & 0x40) {
+            off += ap->security == WEP_AP ? 4 : 8;
+        }
+        if (len >= off + 8 && !memcmp(frame + off, llc_hdr, sizeof(llc_hdr)) &&
+            lduw_be_p(frame + off + 6) == 0x888e) {
+            rtw_auth_send(s, 2, frame + off + 8, len - off - 8);
+            return;
+        }
+        if (ap->security == WEP_AP) {
+            unsigned keylen = strlen(ap->password);
+            uint16_t ctrl = lduw_le_p(s->cam[0]);
+            if (!(ctrl & 0x8000) ||
+                ((ctrl >> 2) & 7) != (keylen == 5 ? 1 : 5) ||
+                memcmp(s->cam[0] + 8, ap->password, keylen)) {
+                return;
+            }
+        }
+        if (!s->authorized || !(frame[1] & 0x40)) {
+            return;
+        }
     }
     memcpy(resp + 4, frame + 10, 6);
     memcpy(resp + 10, ap->mac, 6);
@@ -634,6 +903,7 @@ static void rtw_frame(Rtw88 *s, const uint8_t *frame, size_t len)
         stw_le_p(resp + 24, 0x401);
         stw_le_p(resp + 28, 0xc001);
         n = 30 + beacon_ies(resp + 30, ap, true);
+        rtw_auth_close(s);
         memcpy(s->bssid, ap->mac, 6);
         memcpy(s->station, frame + 10, 6);
         timer_mod(s->beacon, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
@@ -653,6 +923,9 @@ static void rtw_frame(Rtw88 *s, const uint8_t *frame, size_t len)
     case 0x88: {
         unsigned off = frame[0] == 0x88 ? 26 : 24;
         uint8_t eth[2400];
+        if (frame[1] & 0x40) {
+            off += ap->security == WEP_AP ? 4 : 8;
+        }
 
         if ((frame[1] & 3) != 1 || len < off + 8 || len > sizeof(eth) ||
             memcmp(s->bssid, ap->mac, 6) || memcmp(frame + 10, s->station, 6) ||
@@ -856,6 +1129,17 @@ static void rtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         timer_del(s->beacon);
         s->rx_index = 0;
         memset(s->txptr, 0, sizeof(s->txptr));
+    }
+    /* CAM command and content registers, see rtw88/sec.c. */
+    if (addr <= 0x673 && addr + size > 0x673) {
+        unsigned cmd = ldl_le_p(r + 0x670);
+        unsigned index = (cmd >> 3) & 31;
+        if (cmd & (1U << 30)) {
+            memset(s->cam, 0, sizeof(s->cam));
+        } else if ((cmd & (1U << 16)) && index < 4) {
+            memcpy(s->cam[index] + (cmd & 7) * 4, r + 0x674, 4);
+        }
+        r[0x673] &= ~0x80;
     }
     r[0x1cc] = 0;
     r[0x1e7] |= 1;
@@ -1088,6 +1372,7 @@ static void rtw_realize(PCIDevice *pci, Error **errp)
 
 static void rtw_net_exit(Rtw88 *s)
 {
+    rtw_auth_close(s);
     g_queue_clear_full(&s->incoming, (GDestroyNotify)g_byte_array_unref);
     timer_free(s->tx_report);
     timer_free(s->tune);
@@ -1117,6 +1402,7 @@ static void rtw_class_init(ObjectClass *klass, const void *data)
     PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
     DeviceClass *dc = DEVICE_CLASS(klass);
     object_class_property_add_str(klass, "air", get_air, set_air);
+    object_class_property_add_str(klass, "air-file", NULL, set_air_file);
     pc->vendor_id = 0x10ec;
     pc->device_id = 0xc822;
     pc->class_id = PCI_CLASS_NETWORK_OTHER;
@@ -1130,6 +1416,7 @@ static void rtw_class_init(ObjectClass *klass, const void *data)
 
 static void rtw_init(Object *obj)
 {
+    radio(obj)->auth_fd = -1;
     default_air(&radio(obj)->air);
 }
 
@@ -1318,6 +1605,7 @@ static void rtw_usb_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     object_class_property_add_str(klass, "air", get_air, set_air);
+    object_class_property_add_str(klass, "air-file", NULL, set_air_file);
     uc->product_desc = "RTW88 Wireless Adapter";
     uc->realize = rtw_usb_realize;
     uc->unrealize = rtw_usb_unrealize;
@@ -1596,6 +1884,7 @@ static void rtw_sd_class_init(ObjectClass *klass, const void *data)
     SDCardClass *sc = SD_BUS_DEVICE_CLASS(klass);
 
     object_class_property_add_str(klass, "air", get_air, set_air);
+    object_class_property_add_str(klass, "air-file", NULL, set_air_file);
     dc->bus_type = TYPE_SD_BUS;
     dc->realize = rtw_sd_realize;
     dc->unrealize = rtw_sd_exit;
