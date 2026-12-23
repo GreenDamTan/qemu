@@ -4,6 +4,7 @@
  * lwfinger/rtw88 (mac.c, efuse.c, pci.c, usb.c, sdio.c, rtw8723x.h).
  */
 #include "qemu/osdep.h"
+#include "hw/net/rtw88-group.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pcie.h"
 #include "hw/pci/msi.h"
@@ -70,6 +71,10 @@ typedef struct Rtw88 {
     GQueue incoming;
     MemoryRegion mmio;
     char *chip;
+    RtwGroup peers;
+    unsigned ad_len;
+    uint8_t ad[1024];
+    QEMUTimer *announce;
     uint16_t id;
     bool legacy;
     uint32_t txptr[5], rx_index;
@@ -141,6 +146,8 @@ static void rtw_reset(DeviceState *dev)
     timer_del(s->tx_report);
     s->pending_reports = 0;
     memset(s->pci_reports, 0, sizeof(s->pci_reports));
+    timer_del(s->announce);
+    s->ad_len = 0;
     s->channel = 0;
     s->rx_index = 0;
     memset(s->txptr, 0, sizeof(s->txptr));
@@ -551,6 +558,77 @@ static void rtw_beacon(Rtw88 *s, const AccessPoint *ap)
     rtw_rx(s, pkt, 36 + n + 4, ap->channel, ap->signal);
 }
 
+/* One private Linux abstract socket per member, no shared host interfaces. */
+static void peer_send(Rtw88 *s, const uint8_t *frame, size_t length)
+{
+    uint8_t pkt[2401];
+    if (s->peers.peer_fd < 0 || length < 24 || length > sizeof(pkt) - 1 ||
+        !s->channel) {
+        return;
+    }
+    pkt[0] = s->channel;
+    memcpy(pkt + 1, frame, length);
+    group_send(&s->peers, pkt, length + 1);
+}
+
+static void peer_read(void *opaque)
+{
+    Rtw88 *s = opaque;
+    uint8_t pkt[2405] = { 0 };
+    ssize_t len = group_read(&s->peers, pkt, sizeof(pkt) - 4);
+    if (len < 25 || !valid_channel(pkt[0]) ||
+        (single_band(s) && pkt[0] > 14) || s->regs[0x100] == 0xea) {
+        return;
+    }
+    /* An incoming beacon must not tune an uninitialized receiver. */
+    if (!s->channel || !(s->regs[0x100] & BIT(7))) {
+        return;
+    }
+    if (pkt[1] != 0x80 && s->channel != pkt[0]) {
+        return;
+    }
+    rtw_rx(s, pkt + 1, len + 3, pkt[0], -40);
+    rtw_irq(s);
+}
+
+static void peer_beacon(void *opaque)
+{
+    Rtw88 *s = opaque;
+    if (s->ad_len) {
+        stw_le_p(s->ad + 22, s->seq++ << 4);
+        stq_le_p(s->ad + 24, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
+        peer_send(s, s->ad, s->ad_len);
+        timer_mod(s->announce, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
+    }
+}
+
+static void peer_reserved(Rtw88 *s, const uint8_t *buf, size_t len)
+{
+    if (s->peers.peer_fd < 0 || len < 38 || buf[0] != 0x80 || buf[36] != 0) {
+        return;
+    }
+    unsigned n = 36;
+    len = MIN(len, sizeof(s->ad));
+    while (n + 2 <= len && n + 2 + buf[n + 1] <= len) {
+        if (n > 36 && buf[n] == 0) {
+            break;
+        }
+        if ((buf[n] == 3 || buf[n] == 61) && buf[n + 1] &&
+            valid_channel(buf[n + 2])) {
+            s->channel = buf[n + 2];
+        }
+        n += 2 + buf[n + 1];
+    }
+    if (!s->channel) {
+        s->channel = 1;
+    }
+    if (n > 38) {
+        memcpy(s->ad, buf, n);
+        s->ad_len = n;
+        peer_beacon(s);
+    }
+}
+
 static void rtw_scan(Rtw88 *s)
 {
     static const uint8_t done[] = { 0xff, 0, 3, 4, 0, 0, 0, 0 };
@@ -817,6 +895,9 @@ static void rtw_frame(Rtw88 *s, const uint8_t *frame, size_t len)
         return;
     }
     ap = rtw_find_ap(s, frame + 4);
+    if (!ap) {
+        peer_send(s, frame, len);
+    }
     if (frame[0] == 0x40) {
         /* Directed probes may disclose a hidden SSID to the requester. */
         if (len < 26 || frame[24] || frame[25] > len - 26) {
@@ -1276,6 +1357,17 @@ static void rtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         r[0x1a0] = 0x19;
     }
     if (r[0x383] & 0x10) {
+        if (s->pci && s->peers.peer_fd >= 0) {
+            uint8_t bd[16], buf[1024];
+            dma_addr_t dma = rtw_dma32(r + 0x308);
+            if (dma && pci_dma_read(s->pci, dma, bd, 16) == MEMTX_OK) {
+                unsigned length = MIN(sizeof(buf), lduw_le_p(bd + 8));
+                dma = rtw_dma32(bd + 12);
+                if (pci_dma_read(s->pci, dma, buf, length) == MEMTX_OK) {
+                    peer_reserved(s, buf, length);
+                }
+            }
+        }
         r[0x383] &= ~0x10;
         if (!s->legacy && !single_band(s)) {
             r[0x205] |= 0x80;
@@ -1328,6 +1420,7 @@ static void rtw_net_init(Rtw88 *s, DeviceState *dev, unsigned mac_offset)
     s->nic = qemu_new_nic(&rtw_net, &s->conf, object_get_typename(OBJECT(dev)),
                           dev->id, &dev->mem_reentrancy_guard, s);
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
+    s->announce = timer_new_ms(QEMU_CLOCK_VIRTUAL, peer_beacon, s);
     s->tx_report = timer_new_ms(QEMU_CLOCK_VIRTUAL, rtw_reports, s);
     s->tune = timer_new_ms(QEMU_CLOCK_VIRTUAL, rtw_tuned, s);
     s->beacon = timer_new_ms(QEMU_CLOCK_VIRTUAL, rtw_heartbeat, s);
@@ -1366,6 +1459,9 @@ static void rtw_realize(PCIDevice *pci, Error **errp)
     }
     memory_region_init_io(&s->mmio, OBJECT(pci), &rtw_ops, s, TYPE_RTW_PCI,
                           sizeof(s->regs));
+    if (!group_init(&s->peers, "wifi", peer_read, s, errp)) {
+        return;
+    }
     rtw_net_init(s, DEVICE(pci), s->id == 0xc822 ? 0x120 : 0xd0);
     pci_register_bar(pci, 2, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
 }
@@ -1374,6 +1470,8 @@ static void rtw_net_exit(Rtw88 *s)
 {
     rtw_auth_close(s);
     g_queue_clear_full(&s->incoming, (GDestroyNotify)g_byte_array_unref);
+    group_close(&s->peers);
+    timer_free(s->announce);
     timer_free(s->tx_report);
     timer_free(s->tune);
     timer_free(s->beacon);
@@ -1389,6 +1487,7 @@ static void rtw_exit(PCIDevice *pci)
 
 static const Property rtw_props[] = {
     DEFINE_PROP_STRING("chip", RtwPCI, radio.chip),
+    DEFINE_PROP_STRING("group", RtwPCI, radio.peers.group),
     DEFINE_NIC_PROPERTIES(RtwPCI, radio.conf),
 };
 
@@ -1416,6 +1515,7 @@ static void rtw_class_init(ObjectClass *klass, const void *data)
 
 static void rtw_init(Object *obj)
 {
+    radio(obj)->peers.peer_fd = -1;
     radio(obj)->auth_fd = -1;
     default_air(&radio(obj)->air);
 }
@@ -1494,6 +1594,7 @@ static void rtw_stream_tx(Rtw88 *s, const uint8_t *data, unsigned length)
             return;
         }
         if (qsel == 16) {
+            peer_reserved(s, data + offset, plen);
             if (s->id != 0x8812 && s->id != 0x8821 && !single_band(s)) {
                 s->regs[0x205] |= 0x80;
             }
@@ -1568,6 +1669,9 @@ static void rtw_usb_realize(USBDevice *dev, Error **errp)
             dev->usb_desc = &u->desc;
             usb_desc_create_serial(dev);
             usb_desc_init(dev);
+            if (!group_init(&s->peers, "wifi", peer_read, s, errp)) {
+                return;
+            }
             rtw_net_init(s, DEVICE(dev), models[i].mac);
             rtw_reset(DEVICE(dev));
             return;
@@ -1588,6 +1692,7 @@ static void rtw_usb_unrealize(USBDevice *dev)
 
 static const Property usb_props[] = {
     DEFINE_PROP_STRING("chip", RtwUSB, radio.chip),
+    DEFINE_PROP_STRING("group", RtwUSB, radio.peers.group),
     DEFINE_NIC_PROPERTIES(RtwUSB, radio.conf),
 };
 
@@ -1856,6 +1961,9 @@ static void rtw_sd_realize(DeviceState *dev, Error **errp)
         if (!s->chip || !strcmp(s->chip, models[i].name)) {
             s->id = models[i].id;
             s->sd = sd;
+            if (!group_init(&s->peers, "wifi", peer_read, s, errp)) {
+                return;
+            }
             rtw_net_init(s, dev, s->id == 0xc822 ? 0x16a : 0x11a);
             rtw_sd_reset(dev);
             sdbus_set_inserted(SD_BUS(qdev_get_parent_bus(dev)), true);
@@ -1875,6 +1983,7 @@ static void rtw_sd_exit(DeviceState *dev)
 
 static const Property sd_props[] = {
     DEFINE_PROP_STRING("chip", RtwSD, radio.chip),
+    DEFINE_PROP_STRING("group", RtwSD, radio.peers.group),
     DEFINE_NIC_PROPERTIES(RtwSD, radio.conf),
 };
 
