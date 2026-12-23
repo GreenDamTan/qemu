@@ -40,7 +40,7 @@ static SDState *get_card(SDBus *sdbus)
     if (!kid) {
         return NULL;
     }
-    return SDMMC_COMMON(kid->child);
+    return SD_BUS_DEVICE(kid->child);
 }
 
 uint8_t sdbus_get_dat_lines(SDBus *sdbus)
@@ -49,7 +49,7 @@ uint8_t sdbus_get_dat_lines(SDBus *sdbus)
     uint8_t dat_lines = 0b1111; /* 4 bit bus width */
 
     if (slave) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(slave);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(slave);
 
         if (sc->get_dat_lines) {
             dat_lines = sc->get_dat_lines(slave);
@@ -66,7 +66,7 @@ bool sdbus_get_cmd_line(SDBus *sdbus)
     bool cmd_line = true;
 
     if (slave) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(slave);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(slave);
 
         if (sc->get_cmd_line) {
             cmd_line = sc->get_cmd_line(slave);
@@ -83,7 +83,7 @@ void sdbus_set_voltage(SDBus *sdbus, uint16_t millivolts)
 
     trace_sdbus_set_voltage(sdbus_name(sdbus), millivolts);
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         assert(sc->set_voltage);
         sc->set_voltage(card, millivolts);
@@ -97,7 +97,7 @@ size_t sdbus_do_command(SDBus *sdbus, SDRequest *req,
 
     trace_sdbus_command(sdbus_name(sdbus), req->cmd, req->arg);
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         return sc->do_command(card, req, resp, respsz);
     }
@@ -111,7 +111,7 @@ void sdbus_write_byte(SDBus *sdbus, uint8_t value)
 
     trace_sdbus_write(sdbus_name(sdbus), value);
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         sc->write_byte(card, value);
     }
@@ -123,7 +123,7 @@ void sdbus_write_data(SDBus *sdbus, const void *buf, size_t length)
     const uint8_t *data = buf;
 
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         for (size_t i = 0; i < length; i++) {
             trace_sdbus_write(sdbus_name(sdbus), data[i]);
@@ -138,7 +138,7 @@ uint8_t sdbus_read_byte(SDBus *sdbus)
     uint8_t value = 0;
 
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         value = sc->read_byte(card);
     }
@@ -153,7 +153,7 @@ void sdbus_read_data(SDBus *sdbus, void *buf, size_t length)
     uint8_t *data = buf;
 
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         for (size_t i = 0; i < length; i++) {
             data[i] = sc->read_byte(card);
@@ -167,7 +167,7 @@ bool sdbus_receive_ready(SDBus *sdbus)
     SDState *card = get_card(sdbus);
 
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         return sc->receive_ready(card);
     }
@@ -180,7 +180,7 @@ bool sdbus_data_ready(SDBus *sdbus)
     SDState *card = get_card(sdbus);
 
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         return sc->data_ready(card);
     }
@@ -193,7 +193,7 @@ bool sdbus_get_inserted(SDBus *sdbus)
     SDState *card = get_card(sdbus);
 
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         return sc->get_inserted(card);
     }
@@ -206,7 +206,7 @@ bool sdbus_get_readonly(SDBus *sdbus)
     SDState *card = get_card(sdbus);
 
     if (card) {
-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
 
         return sc->get_readonly(card);
     }
@@ -252,7 +252,7 @@ void sdbus_reparent_card(SDBus *from, SDBus *to)
         return;
     }
 
-    sc = SDMMC_COMMON_GET_CLASS(card);
+    sc = SD_BUS_DEVICE_GET_CLASS(card);
     readonly = sc->get_readonly(card);
 
     sdbus_set_inserted(from, false);
@@ -261,7 +261,25 @@ void sdbus_reparent_card(SDBus *from, SDBus *to)
     sdbus_set_readonly(to, readonly);
 }
 
+void sdbus_set_card_irq(SDBus *bus, bool level)
+{
+    SDBusClass *klass = SD_BUS_GET_CLASS(bus);
+
+    if (bus->card_irq != level) {
+        bus->card_irq = level;
+        if (klass->irq_changed) {
+            klass->irq_changed(BUS(bus)->parent);
+        }
+    }
+}
+
 static const TypeInfo sd_bus_types[] = {
+    {
+        .name           = TYPE_SD_BUS_DEVICE,
+        .parent         = TYPE_DEVICE,
+        .abstract       = true,
+        .class_size     = sizeof(SDCardClass),
+    },
     {
         .name           = TYPE_SD_BUS,
         .parent         = TYPE_BUS,

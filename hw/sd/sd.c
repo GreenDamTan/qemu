@@ -3350,7 +3350,7 @@ static void emmc_class_init(ObjectClass *klass, const void *data)
 static const TypeInfo sd_types[] = {
     {
         .name           = TYPE_SDMMC_COMMON,
-        .parent         = TYPE_DEVICE,
+        .parent         = TYPE_SD_BUS_DEVICE,
         .abstract       = true,
         .instance_size  = sizeof(SDState),
         .class_size     = sizeof(SDCardClass),
