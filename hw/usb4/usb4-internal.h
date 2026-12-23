@@ -535,6 +535,8 @@ bool usb4_device_set_cable(USB4Device *d, bool in, Error **errp);
 const char *usb4_device_vendor_name(USB4Device *d);
 const char *usb4_device_model_name(USB4Device *d);
 /* Dock mode: a PCIe switch with NVMe, NIC and xHCI behind the tunnel. */
+unsigned usb4_device_card_branch(USB4Device *d, bool *connected);
+const char *usb4_device_pcie_slot(USB4Device *d, unsigned index);
 bool usb4_device_dock(USB4Device *d);
 const char *usb4_device_nic_netdev(USB4Device *d);  /* netdev id */
 const char *usb4_device_usb_drive(USB4Device *d);   /* blockdev id */
