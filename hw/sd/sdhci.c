@@ -220,11 +220,24 @@ static uint8_t sdhci_slotint(SDHCIState *s)
 /* Return true if IRQ was pending and delivered */
 static bool sdhci_update_irq(SDHCIState *s)
 {
-    bool pending = sdhci_slotint(s);
+    bool pending;
+
+    /* DAT1 is level-sensitive. Re-evaluate it when Linux unmasks SDIO. */
+    if (s->sdbus.card_irq && (s->norintstsen & SDHC_NISEN_CARDINT)) {
+        s->norintsts |= SDHC_NIS_CARDINT;
+    } else {
+        s->norintsts &= ~SDHC_NIS_CARDINT;
+    }
+    pending = sdhci_slotint(s);
 
     qemu_set_irq(s->irq, pending);
 
     return pending;
+}
+
+static void sdhci_card_irq_changed(DeviceState *dev)
+{
+    sdhci_update_irq((SDHCIState *)dev);
 }
 
 static void sdhci_raise_insertion_irq(void *opaque)
@@ -1603,6 +1616,7 @@ static void sdhci_bus_class_init(ObjectClass *klass, const void *data)
 {
     SDBusClass *sbc = SD_BUS_CLASS(klass);
 
+    sbc->irq_changed = sdhci_card_irq_changed;
     sbc->set_inserted = sdhci_set_inserted;
     sbc->set_readonly = sdhci_set_readonly;
 }

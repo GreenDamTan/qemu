@@ -136,12 +136,16 @@ struct SDCardClass {
     const struct SDProto *proto;
 };
 
+#define TYPE_SD_BUS_DEVICE "sd-bus-device"
+DECLARE_OBJ_CHECKERS(SDState, SDCardClass, SD_BUS_DEVICE, TYPE_SD_BUS_DEVICE)
+
 #define TYPE_SD_BUS "sd-bus"
 OBJECT_DECLARE_TYPE(SDBus, SDBusClass,
                     SD_BUS)
 
 struct SDBus {
     BusState qbus;
+    bool card_irq;
 };
 
 struct SDBusClass {
@@ -152,6 +156,7 @@ struct SDBusClass {
     /* These methods are called by the SD device to notify the controller
      * when the card insertion or readonly status changes
      */
+    void (*irq_changed)(DeviceState *dev);
     void (*set_inserted)(DeviceState *dev, bool inserted);
     void (*set_readonly)(DeviceState *dev, bool readonly);
 };
@@ -225,6 +230,7 @@ void sdbus_reparent_card(SDBus *from, SDBus *to);
 
 /* Functions to be used by SD devices to report back to qdevified controllers */
 void sdbus_set_inserted(SDBus *sd, bool inserted);
+void sdbus_set_card_irq(SDBus *sd, bool level);
 void sdbus_set_readonly(SDBus *sd, bool inserted);
 
 #endif /* HW_SD_H */
