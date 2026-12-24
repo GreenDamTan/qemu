@@ -303,8 +303,9 @@ static void default_air(Environment *air)
         g_autofree char *mode = g_ascii_strup(security_names[i % 6], -1);
 
         ap->security = i % 6;
-        pstrcpy(ap->password, sizeof(ap->password),
-                RTW_DEFAULT_PASSWORD);
+        if (ap->security != OPEN_AP) {
+            pstrcpy(ap->password, sizeof(ap->password), RTW_DEFAULT_PASSWORD);
+        }
         ap->channel = channels[i];
         ap->signal = -30 - 5 * i;
         ap->mac[0] = 2;
@@ -315,9 +316,19 @@ static void default_air(Environment *air)
     }
 }
 
-static char *get_air(Object *obj, Error **errp)
+static bool wep_key_matches(Rtw88 *s, AccessPoint *ap)
 {
-    Environment *air = &radio(obj)->air;
+    unsigned keylen = strlen(ap->password);
+    uint16_t ctrl = lduw_le_p(s->cam[0]);
+
+    return (ctrl & 0x8000) && ((ctrl >> 2) & 7) == (keylen == 5 ? 1 : 5) &&
+           !memcmp(s->cam[0] + 8, ap->password, keylen);
+}
+
+static char *air_json(Object *obj, bool runtime)
+{
+    Rtw88 *s = radio(obj);
+    Environment *air = &s->air;
     g_autoptr(QList) list = qlist_new();
 
     for (unsigned i = 0; i < air->count; i++) {
@@ -331,9 +342,29 @@ static char *get_air(Object *obj, Error **errp)
         qdict_put_int(d, "rssi", ap->signal);
         qdict_put_str(d, "security", security_names[ap->security]);
         qdict_put_bool(d, "hidden", ap->hidden);
+        if (runtime) {
+            bool connected = !memcmp(s->bssid, ap->mac, 6) &&
+                             (ap->security == OPEN_AP || s->authorized) &&
+                             (ap->security != WEP_AP || wep_key_matches(s, ap));
+
+            qdict_put_bool(d, "connected", connected);
+            if (ap->security != OPEN_AP) {
+                qdict_put_str(d, "password", ap->password);
+            }
+        }
         qlist_append(list, d);
     }
     return g_string_free(qobject_to_json(QOBJECT(list)), false);
+}
+
+static char *get_air(Object *obj, Error **errp)
+{
+    return air_json(obj, false);
+}
+
+static char *get_air_status(Object *obj, Error **errp)
+{
+    return air_json(obj, true);
 }
 
 static bool valid_channel(int64_t ch)
@@ -952,14 +983,8 @@ static void rtw_frame(Rtw88 *s, const uint8_t *frame, size_t len)
             rtw_auth_send(s, 2, frame + off + 8, len - off - 8);
             return;
         }
-        if (ap->security == WEP_AP) {
-            unsigned keylen = strlen(ap->password);
-            uint16_t ctrl = lduw_le_p(s->cam[0]);
-            if (!(ctrl & 0x8000) ||
-                ((ctrl >> 2) & 7) != (keylen == 5 ? 1 : 5) ||
-                memcmp(s->cam[0] + 8, ap->password, keylen)) {
-                return;
-            }
+        if (ap->security == WEP_AP && !wep_key_matches(s, ap)) {
+            return;
         }
         if (!s->authorized || !(frame[1] & 0x40)) {
             return;
@@ -1501,6 +1526,7 @@ static void rtw_class_init(ObjectClass *klass, const void *data)
     PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
     DeviceClass *dc = DEVICE_CLASS(klass);
     object_class_property_add_str(klass, "air", get_air, set_air);
+    object_class_property_add_str(klass, "air-status", get_air_status, NULL);
     object_class_property_add_str(klass, "air-file", NULL, set_air_file);
     pc->vendor_id = 0x10ec;
     pc->device_id = 0xc822;
@@ -1710,6 +1736,7 @@ static void rtw_usb_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     object_class_property_add_str(klass, "air", get_air, set_air);
+    object_class_property_add_str(klass, "air-status", get_air_status, NULL);
     object_class_property_add_str(klass, "air-file", NULL, set_air_file);
     uc->product_desc = "RTW88 Wireless Adapter";
     uc->realize = rtw_usb_realize;
@@ -1993,6 +2020,7 @@ static void rtw_sd_class_init(ObjectClass *klass, const void *data)
     SDCardClass *sc = SD_BUS_DEVICE_CLASS(klass);
 
     object_class_property_add_str(klass, "air", get_air, set_air);
+    object_class_property_add_str(klass, "air-status", get_air_status, NULL);
     object_class_property_add_str(klass, "air-file", NULL, set_air_file);
     dc->bus_type = TYPE_SD_BUS;
     dc->realize = rtw_sd_realize;

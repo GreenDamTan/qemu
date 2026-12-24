@@ -183,6 +183,21 @@ class WirelessTest(QemuSystemTest):
                                  value=json.dumps({**changed, key: value}))
             self.assertIn('error', result)
         original = read(radios[0])
+        for radio in radios:
+            saved = read(radio)
+            status = dict(radio, property='air-status')
+            for ap in read(status):
+                self.assertFalse(ap.pop('connected'))
+                if ap['security'] != 'open':
+                    self.assertEqual(ap.pop('password'), 'password12345')
+                self.assertIn(ap, read(radio))
+            custom = dict(original[0], security='wpa2', password='temporary')
+            self.vm.cmd('qom-set', value=json.dumps([custom]), **radio)
+            self.assertEqual(read(status), [dict(custom, connected=False)])
+            self.assertNotIn('password', read(radio)[0])
+            self.vm.cmd('qom-set', value='[]', **radio)
+            self.assertEqual(read(status), [])
+            self.vm.cmd('qom-set', value=json.dumps(saved), **radio)
         edited = read(radios[0])
         edited[0].update(ssid='测试', rssi=-100)
         self.vm.cmd('qom-set', value=json.dumps(edited), **radios[0])
