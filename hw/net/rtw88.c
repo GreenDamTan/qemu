@@ -84,6 +84,9 @@ typedef struct Rtw88 {
     uint16_t bt_tx, bt_rx;
     bool bt_queried;
     uint8_t bt_lna;
+    uint8_t tdma[5];
+    uint8_t bt_power, bt_ignore, tdma_slot, slot_extend;
+    uint32_t coex_channel, toggle[2];
     uint8_t lte[256][4];
     RtwGroup peers;
     unsigned ad_len;
@@ -203,6 +206,9 @@ static void rtw_reset(DeviceState *dev)
     s->bt_flags = 0;
     s->bt_queried = false;
     s->bt_lna = 0;
+    memset(s->tdma, 0, sizeof(s->tdma));
+    s->bt_power = s->bt_ignore = s->tdma_slot = s->slot_extend = 0;
+    s->coex_channel = s->toggle[0] = s->toggle[1] = 0;
     s->regs[0x7c3] = s->regs[0x1703] = BIT(5);
     if (s->bt_peer) {
         s->regs[0x6a] |= BIT(2);
@@ -379,7 +385,8 @@ static void rtw_drop_event(Rtw88 *s, uint8_t id, uint8_t macid)
         GBytes *event = it->data;
         const uint8_t *data = g_bytes_get_data(event, NULL);
 
-        if (data[0] == id && (id != 0x0c || data[3] == macid)) {
+        if (data[0] == id && (id != 0x0c || data[3] == macid) &&
+            (id != 9 || data[2] == macid)) {
             g_queue_delete_link(&s->fw_events, it);
             g_bytes_unref(event);
             break;
@@ -390,7 +397,8 @@ static void rtw_drop_event(Rtw88 *s, uint8_t id, uint8_t macid)
 static void rtw_event(Rtw88 *s, const uint8_t *data, size_t len)
 {
     if (data[0] != 0x0b || s->fw_events.length >= 128) {
-        rtw_drop_event(s, data[0], data[3]);
+        /* BT status and TDMA acknowledgements share C2H 9. */
+        rtw_drop_event(s, data[0], data[0] == 9 ? data[2] : data[3]);
     }
     if (s->fw_events.length || !rtw_rx(s, data, len, 0, 0)) {
         g_queue_push_tail(&s->fw_events, g_bytes_new(data, len));
@@ -468,6 +476,41 @@ static void rtw_coex_cmd(Rtw88 *s, const uint8_t *cmd)
     /* coex.c consumes seven BT info bytes and eight MP response bytes. */
     s->bt_flags = rtw_bt_flags(s);
     switch (cmd[0]) {
+    case 0x60: {
+        /* coex.c expects COEX_BTINFO_SRC_H2C60 and five TDMA bytes. */
+        uint8_t ack[9] = { 9, 0, 5 };
+
+        memcpy(s->tdma, cmd + 1, 3);
+        memcpy(s->tdma + 3, cmd + 0x20, 2);
+        memcpy(ack + 3, s->tdma, sizeof(s->tdma));
+        rtw_event(s, ack, sizeof(ack));
+        break;
+    }
+    case 0x62:
+        s->bt_power = cmd[1];
+        break;
+    case 0x63:
+        s->bt_ignore = cmd[1] & 1;
+        break;
+    case 0x66:
+        s->coex_channel = ldl_le_p(cmd) >> 8;
+        break;
+    case 0x69:
+        /* Capture firmware policy without imposing an implicit speed cap. */
+        switch (cmd[1]) {
+        case 0x0b:
+            s->tdma_slot = cmd[2];
+            break;
+        case 0x0c:
+            s->slot_extend = !cmd[2];
+            break;
+        case 0x0d:
+        case 0x07:
+            s->toggle[cmd[1] == 7] = cmd[3] |
+                (ldl_le_p(cmd + 0x20) << 8);
+            break;
+        }
+        break;
     case 0x61:
         s->bt_queried = true;
         if (s->bt_flags) {
@@ -655,6 +698,15 @@ static char *get_profile(Object *obj, Error **errp)
     qdict_put_int(d, "remote-wake", s->remote_wake);
     qdict_put_int(d, "wake-reason", s->regs[0x1c7]);
     qdict_put_int(d, "bt-flags", s->bt_flags);
+    qdict_put_int(d, "tdma", ldl_le_p(s->tdma) | (uint64_t)s->tdma[4] << 32);
+    qdict_put_int(d, "tdma-slot", s->tdma_slot);
+    qdict_put_int(d, "slot-extend", s->slot_extend);
+    qdict_put_int(d, "bt-power", s->bt_power);
+    qdict_put_int(d, "bt-ignore", s->bt_ignore);
+    qdict_put_int(d, "bt-lna", s->bt_lna);
+    qdict_put_int(d, "coex-channel", s->coex_channel);
+    qdict_put_int(d, "toggle-a", s->toggle[0]);
+    qdict_put_int(d, "toggle-b", s->toggle[1]);
     qdict_put_int(d, "effective-rate", coex_busy(s) ? s->profile[3] : 0);
     qdict_put_int(d, "rx-drops", s->drops[0]);
     qdict_put_int(d, "tx-drops", s->drops[1]);
@@ -2011,8 +2063,9 @@ static void rtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
             }
         } else if (size == 4 && (val & 0xff) == 0x81) {
             s->remote_wake = val >> 8;
-        } else if (size == 4 && ((val & 0xff) == 0x61 || (val & 0xff) == 0x67 ||
-                          (val & 0xff) == 0x73)) {
+        } else if (size == 4 && (((val & 0xff) >= 0x60 &&
+                                 (val & 0xff) <= 0x69) ||
+                                (val & 0xff) == 0x73)) {
             rtw_coex_cmd(s, r + addr);
         } else if (size == 4 && s->id == 0xc822 && (val & 0xff) == 0x6d) {
             /* rtw8822c_rfk_handshake waits on both start and finish. */
