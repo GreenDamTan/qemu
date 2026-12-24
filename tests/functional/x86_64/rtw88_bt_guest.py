@@ -60,6 +60,34 @@ def payload(s, op, h):
     cmd(s, op, data.ljust(32, bytes(1)).hex())
 
 
+for s in (a, b):
+    assert cmd(s, 0x1002)[26] & 0x78 == 0x78
+    assert cmd(s, 0x200F) == b"\x10"
+    cmd(s, 0x2011, "00", 18)
+    for i in range(16):
+        cmd(s, 0x2011, f"01{i:012x}")
+    cmd(s, 0x2011, "00010000118802", 7)
+    cmd(s, 0x2012, "01000000000000")
+    cmd(s, 0x2012, "01000000000000", 18)
+    cmd(s, 0x2011, "00010000118802")
+    cmd(s, 0x2011, "00010000118802", 18)
+    cmd(s, 0x2010)
+    cmd(s, 0x2011, "01010000118802")
+    cmd(s, 0x200B, "00100010000001")
+    cmd(s, 0x200C, "0101")
+    cmd(s, 0x2010, "", 12)
+    assert not reports(s, 0.45)
+    cmd(s, 0x200C, "0000")
+    cmd(s, 0x2011, "00010000118802")
+    cmd(s, 0x200C, "0101")
+    assert reports(s, 0.45) == [0]
+    cmd(s, 0xC03)
+    cmd(s, 0x200B, "00100010000001")
+    cmd(s, 0x200C, "0101")
+    assert not reports(s, 0.45)
+    cmd(s, 0xC03)
+print("LE accept list")
+
 payload(a, 0x2008, "020106")
 payload(a, 0x2009, "03094142")
 cmd(a, 0x200A, "01")
@@ -115,6 +143,40 @@ cmd(a, 0xC1A, "03")
 cmd(a, 0xC1A, "04", 18)
 assert cmd(a, 0xC19) == bytes([3])
 print(10, "classic scan")
+
+
+def expect_event(s, event):
+    packet = s.recv(1000)
+    assert packet[:2] == bytes([4, event]), packet.hex()
+    assert packet[2] == len(packet) - 3
+    return packet[3:]
+
+
+def classic_peers(s):
+    names = [b"RTW Serial", b"RTW Keyboard", b"RTW Mouse", b"RTW Headphones"]
+    cmd(s, 0x0401, "338b9e0400")
+    peers = [expect_event(s, 2)[1:7] for _ in names]
+    assert expect_event(s, 1) == bytes(1)
+    assert len(set(peers)) == len(names)
+    for addr, name in zip(peers, names):
+        cmd(s, 0x0419, addr.hex() + "01000000")
+        reply = expect_event(s, 7)
+        assert reply[:7] == bytes(1) + addr
+        assert reply[7:].rstrip(b"\x00") == name
+        cmd(s, 0x0405, addr.hex() + "18cc0100000001")
+        link = expect_event(s, 3)
+        assert link[0] == 0 and link[3:9] == addr
+        handle = link[1:3].hex()
+        cmd(s, 0x041B, handle)
+        assert expect_event(s, 11)[:3] == link[:3]
+        cmd(s, 0x0406, handle + "13")
+        assert expect_event(s, 5)[:3] == link[:3]
+        cmd(s, 0x041B, handle, 2)
+
+
+for controller in (a, b):
+    classic_peers(controller)
+print("Classic inquiry and links")
 
 
 def connect(s):
