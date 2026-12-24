@@ -41,6 +41,9 @@ struct RtwBT {
     uint16_t air_tx, air_rx;
     bool changed, advertising, scanning, connected, random;
     bool active_scan, filter_duplicates;
+    bool filter_scan;
+    uint8_t accept[16][7]; /* LE address type and little-endian address */
+    unsigned accept_count;
     uint8_t seen[64][43];
     unsigned seen_count, seen_next;
     unsigned adv_ms;
@@ -110,6 +113,8 @@ static void bt_reset(USBDevice *dev)
     s->active_scan = s->filter_duplicates = s->changed = false;
     s->seen_count = s->seen_next = 0;
     s->random_addr = 0;
+    s->accept_count = 0;
+    s->filter_scan = false;
     s->adv_ms = 300;
     memset(s->notify, 0, sizeof(s->notify));
     memset(s->links, 0, sizeof(s->links));
@@ -288,6 +293,16 @@ static bool classic_command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
     }
 }
 
+static int accept_index(RtwBT *s, const uint8_t *peer)
+{
+    for (unsigned i = 0; i < s->accept_count; i++) {
+        if (!memcmp(peer, s->accept[i], sizeof(s->accept[i]))) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static void command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
 {
     uint8_t cc[255] = { 1, op, op >> 8, 0 };
@@ -321,7 +336,7 @@ static void command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
         r[14] = 0xb8;
         r[15] = 2;
         r[25] = 0xf7;
-        r[26] = 0x0f;
+        r[26] = 0x7f;
         n = 64;
         break;
     case 0x1003:
@@ -376,9 +391,10 @@ static void command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
         uint8_t status[] = { 0, 1, 13, 32 };
         uint8_t done[] = { 1, 0, 1, 0, 0, 0, 1, 0, 0, 0x11, 0x88, 2,
                            24, 0, 0, 0, 0xf4, 1, 0 };
-        if (len != 25 || s->connected) {
+        if (len != 25 || s->connected || p[4] > 1) {
             status[0] = 0x12;
-        } else if (memcmp(done + 5, p + 5, 7)) {
+        } else if (p[4] ? accept_index(s, done + 5) < 0 :
+                   memcmp(done + 5, p + 5, 7)) {
             done[1] = 0x3e;
         } else {
             s->connected = true;
@@ -438,9 +454,45 @@ static void command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
     case 0x0c44:
     case 0x0c55:
     case 0x2007:
-    case 0x200f:
         n = 1;
         break;
+    case 0x200f:
+        cc[3] = len ? 0x12 : 0;
+        r[0] = ARRAY_SIZE(s->accept);
+        n = 1;
+        break;
+    case 0x2010:
+    case 0x2011:
+    case 0x2012: {
+        int index;
+
+        if (s->scanning && s->filter_scan) {
+            cc[3] = 0x0c;
+        } else if (op == 0x2010) {
+            if (len) {
+                cc[3] = 0x12;
+            } else {
+                s->accept_count = 0;
+            }
+        } else if (len != 7 || p[0] > 1) {
+            cc[3] = 0x12;
+        } else {
+            index = accept_index(s, p);
+            if (op == 0x2012 && index >= 0) {
+                s->accept_count--;
+                if (index != s->accept_count) {
+                    memcpy(s->accept[index], s->accept[s->accept_count], 7);
+                }
+            } else if (op == 0x2012 || index >= 0) {
+                cc[3] = 0x12;
+            } else if (s->accept_count == ARRAY_SIZE(s->accept)) {
+                cc[3] = 0x07;
+            } else {
+                memcpy(s->accept[s->accept_count++], p, 7);
+            }
+        }
+        break;
+    }
     case 0x201c:
         memset(r, 0xff, 5);
         n = 8;
@@ -493,6 +545,7 @@ static void command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
             cc[3] = 0x12;
         } else {
             s->active_scan = *p;
+            s->filter_scan = p[6] & 1;
         }
         break;
     case 0x200c:
@@ -513,7 +566,6 @@ static void command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
     case 0x0c6d:
     case 0x0c45:
     case 0x2001:
-    case 0x2010:
         break;
     default:
         cc[3] = 1; /* unknown command */
@@ -597,6 +649,9 @@ static char *history(Object *obj, Error **errp)
 static void scan_report(RtwBT *s, const uint8_t *report, unsigned n)
 {
     s->air_rx++;
+    if (s->filter_scan && accept_index(s, report + 3) < 0) {
+        return;
+    }
     if (s->filter_duplicates) {
         for (unsigned i = 0; i < s->seen_count; i++) {
             if (!memcmp(s->seen[i], report, n - 1)) {
