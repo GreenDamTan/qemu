@@ -201,7 +201,7 @@ class WirelessTest(QemuSystemTest):
             vm.qtest('writel 0xe0000c90 0x1800006')
             vm.qtest('clock_step 35000000')
             vm.qtest('writel 0xe0000610 0x452')
-            vm.qtest('writel 0xe0000c90 0x1800001')
+            vm.qtest('writel 0xe0003c60 0x1')
             vm.qtest('clock_step 10000000')
             vm.qtest('writel 0xe0000c90 0x1800030')
             vm.qtest('clock_step 35000000')
@@ -395,6 +395,32 @@ class WirelessTest(QemuSystemTest):
                 result = vm.qtest('readb 0xe0000604')
                 self.assertEqual(int(result.split()[1], 0), expected)
 
+    def test_wake_cam(self):
+        with QEMUQtestMachine(self.qemu_bin) as vm:
+            vm.add_args('-machine', 'q35', '-nodefaults', '-S',
+                        '-device', 'rtw88-pcie,chip=8822ce,addr=4')
+            vm.launch()
+            for reg, value in [(0x18, 0xe0000000), (4, 6)]:
+                vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
+                vm.qtest(f'outl 0xcfc {value}')
+
+            def read(addr):
+                return int(vm.qtest(f'readl {0xe0000000 + addr}').split()[1], 0)
+
+            vm.qtest('writel 0xe0000284 0x40000')
+            self.assertEqual(read(0x284) & 0x60000, 0x60000)
+            vm.qtest('writel 0xe000069c 0x84001234')
+            vm.qtest('writel 0xe0000698 0x80015c00')
+            self.assertFalse(read(0x698) & 0x80000000)
+            vm.qtest('writel 0xe000069c 0')
+            vm.qtest('writel 0xe0000698 0x80005c00')
+            self.assertEqual(read(0x69c), 0x84001234)
+            vm.qtest('writel 0xe0000698 0xc0000000')
+            vm.qtest('writel 0xe0000698 0x80005c00')
+            self.assertEqual(read(0x69c), 0)
+            vm.qtest('writel 0xe00001d0 0x80')
+            self.assertEqual(read(0x284) & 0x60000, 0)
+
     def test_tx_pages(self):
         for chip, pages in [
             ('8821ce', [(i, i + 2) for i in range(0x230, 0x240, 4)]),
@@ -440,6 +466,45 @@ class WirelessTest(QemuSystemTest):
                 self.assertEqual(int(result.split()[1], 0), pos)
             result = vm.qtest('readb 0x11020')
             self.assertEqual(int(result.split()[1], 0), 0x4c)
+
+    def test_radio_settings(self):
+        self.set_machine('q35')
+        preset = {'interference': 1, 'rx-loss': 2, 'tx-loss': 3,
+                  'coex-rate': 80}
+        dev = {'driver': 'rtw88-pcie', 'id': 'wlan0', 'chip': '8822ce',
+               'radio-profile': json.dumps(preset)}
+        self.vm.add_args('-nodefaults', '-S', '-device', json.dumps(dev),
+                         '-device', 'qemu-xhci,id=x',
+                         '-device', 'rtw88-usb,id=wlan1,chip=8821cu,bus=x.0',
+                         '-device', 'sdhci-pci,id=sdhci,sd-spec-version=3',
+                         '-device', 'rtw88-sdio,id=wlan2,chip=8723ds')
+        self.vm.launch()
+
+        def profile(index):
+            return dict(path=f'/machine/peripheral/wlan{index}',
+                        property='radio-profile')
+
+        def read(index):
+            data = json.loads(self.vm.cmd('qom-get', **profile(index)))
+            return {key: data[key] for key in preset}
+
+        startup = [preset, dict.fromkeys(preset, 0), dict.fromkeys(preset, 0)]
+        for index in range(3):
+            self.assertEqual(read(index), startup[index])
+            values = {**preset, 'rx-loss': 100}
+            self.vm.cmd('qom-set', **profile(index), value=json.dumps(values))
+            for invalid in [[], {}, {**values, 'rx-loss': 101},
+                            {**values, 'coex-rate': -1},
+                            {**values, 'tx-loss': '2'}]:
+                result = self.vm.qmp('qom-set', **profile(index),
+                                     value=json.dumps(invalid))
+                self.assertIn('error', result)
+            self.vm.cmd('system_reset')
+            self.vm.event_wait('RESET')
+            self.assertEqual(read(index), values)
+            self.assertEqual(read((index + 1) % 3), startup[(index + 1) % 3])
+            self.vm.cmd('qom-set', **profile(index), value='restore')
+            self.assertEqual(read(index), startup[index])
 
     def test_mixed_radios(self):
         self.set_machine('q35')
