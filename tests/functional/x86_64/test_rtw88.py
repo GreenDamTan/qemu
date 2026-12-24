@@ -4,6 +4,11 @@
 
 import binascii
 import json
+import os
+import socket
+import sys
+import time
+import unittest
 
 from qemu.machine import QEMUQtestMachine
 from qemu_test import QemuSystemTest
@@ -34,6 +39,40 @@ class WirelessTest(QemuSystemTest):
                 vm.cmd('system_reset')
                 vm.event_wait('RESET', timeout=3)
                 self.assertEqual(base(), 1)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux abstract sockets')
+    def test_group_mpdu(self):
+        group = f'frame{os.getpid()}'
+        prefix = f'\0rtw88-wifi-{os.geteuid()}-{group}-'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as peer, \
+                QEMUQtestMachine(self.qemu_bin) as vm:
+            peer.bind(prefix + '1')
+            vm.add_args('-machine', 'q35', '-nodefaults', '-S', '-device',
+                        f'rtw88-pcie,chip=8822ce,addr=4,group={group}')
+            vm.launch()
+            for reg, value in [(0x18, 0xe0000000), (4, 6)]:
+                vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
+                vm.qtest(f'outl 0xcfc {value}')
+            for i in range(4):
+                vm.qtest(f'writel {0x20000 + i * 8} 12288')
+                vm.qtest(f'writel {0x20004 + i * 8} {0x30000 + i * 12288}')
+            vm.qtest('writel 0xe0000338 0x20000')
+            vm.qtest('writew 0xe0000382 4')
+            vm.qtest('writeb 0xe0000100 255')
+            vm.qtest('writel 0xe0000c90 0x1800030')
+            # The group prefix carries the channel, not part of the MPDU.
+            for length in (11455, 11454, 3000):
+                frame = bytes([48, 0x88]) + bytes(length - 2) + b'Z'
+                peer.sendto(frame, prefix + '0')
+            for _ in range(100):
+                if int(vm.qtest('readw 0xe00003b6').split()[1], 0) == 2:
+                    break
+                time.sleep(.01)
+            for base, size in [(0x30000, 11454), (0x33000, 3000)]:
+                header = int(vm.qtest(f'readl {base}').split()[1], 0)
+                self.assertEqual(header & 0x3fff, size)
+                end = vm.qtest(f'readb {base + 56 + size - 1}')
+                self.assertEqual(int(end.split()[1], 0), ord('Z'))
 
     def test_thermal_meter(self):
         for chip in ('8723de', '8812ae', '8821ae', '8814ae',
