@@ -5,6 +5,7 @@
  */
 #include "qemu/osdep.h"
 #include <zlib.h>
+#include <openssl/evp.h>
 #include "hw/net/rtw88-group.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pcie.h"
@@ -15,6 +16,7 @@
 #include "net/net.h"
 #include "migration/vmstate.h"
 #include "qemu/module.h"
+#include "system/runstate.h"
 #include "qemu/bswap.h"
 #include "qapi/error.h"
 
@@ -73,6 +75,16 @@ typedef struct Rtw88 {
     GQueue fw_events;
     MemoryRegion mmio;
     char *chip;
+    unsigned startup[4], profile[4];
+    uint64_t drops[2];
+    int64_t deadline[2];
+    char *bt_peer;
+    QEMUTimer *coex_timer;
+    unsigned bt_flags;
+    uint16_t bt_tx, bt_rx;
+    bool bt_queried;
+    uint8_t bt_lna;
+    uint8_t lte[256][4];
     RtwGroup peers;
     unsigned ad_len;
     uint8_t ad[1024];
@@ -100,10 +112,12 @@ typedef struct Rtw88 {
     Environment air;
     bool irq, authorized;
     uint64_t rxpn;
-    uint8_t cam[4][32];
+    uint8_t cam[32][32];
     uint8_t rx_cipher;
     int auth_fd;
     int64_t next_start;
+    uint32_t wake_cam[256];
+    uint8_t wow, remote_wake;
     uint8_t regs[0x10000];
     uint8_t dbi[4096];
     uint8_t efuse[80];
@@ -179,6 +193,19 @@ static void rtw_reset(DeviceState *dev)
     memset(s->cam, 0, sizeof(s->cam));
     memset(s->dbi, 0, sizeof(s->dbi));
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->wake_cam, 0, sizeof(s->wake_cam));
+    s->wow = s->remote_wake = 0;
+    memset(s->lte, 0, sizeof(s->lte));
+    s->bt_flags = 0;
+    s->bt_queried = false;
+    s->bt_lna = 0;
+    s->regs[0x7c3] = s->regs[0x1703] = BIT(5);
+    if (s->bt_peer) {
+        s->regs[0x6a] |= BIT(2);
+        s->regs[0xaa] = BIT(1);
+        timer_mod(s->coex_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
+    }
+    s->regs[0x41b] = BIT(0); /* MGQ_CPU_EMPTY */
     s->regs[6] = 2;
     s->regs[0x100] = 0xea;
     if (s->id == 0x8812 || s->id == 0x8821) {
@@ -358,9 +385,152 @@ static void rtw_drop_event(Rtw88 *s, uint8_t id, uint8_t macid)
 
 static void rtw_event(Rtw88 *s, const uint8_t *data, size_t len)
 {
-    rtw_drop_event(s, data[0], data[3]);
+    if (data[0] != 0x0b || s->fw_events.length >= 128) {
+        rtw_drop_event(s, data[0], data[3]);
+    }
     if (s->fw_events.length || !rtw_rx(s, data, len, 0, 0)) {
         g_queue_push_tail(&s->fw_events, g_bytes_new(data, len));
+    }
+}
+
+/* Shared radio status. Bits 0..7 follow rtw88/main.h COEX_INFO_*. */
+static unsigned rtw_bt_flags(Rtw88 *s)
+{
+    if (!s->bt_peer) {
+        return 0;
+    }
+    Object *peer = object_resolve_path(s->bt_peer, NULL);
+    g_autofree char *v = peer ?
+        object_property_get_str(peer, "coex-state", NULL) : NULL;
+
+    unsigned flags, tx, rx;
+
+    if (!v || sscanf(v, "%u:%u:%u", &flags, &tx, &rx) != 3) {
+        return 0;
+    }
+    if (s->regs[0x100] != 0xea) {
+        uint8_t *stat = s->regs + ((flags & BIT(5)) ? 0x770 : 0x774);
+
+        stw_le_p(stat, lduw_le_p(stat) + tx - s->bt_tx);
+        stw_le_p(stat + 2, lduw_le_p(stat + 2) + rx - s->bt_rx);
+    }
+    s->bt_tx = tx;
+    s->bt_rx = rx;
+    return flags;
+}
+
+static void rtw_bt_report(Rtw88 *s, unsigned source)
+{
+    uint8_t info[9] = { 9, 0, source, s->bt_flags, 0, 30 };
+
+    rtw_event(s, info, sizeof(info));
+}
+
+static void rtw_coex_tick(void *opaque)
+{
+    Rtw88 *s = opaque;
+    unsigned flags = rtw_bt_flags(s);
+    bool changed = flags != s->bt_flags;
+
+    s->bt_flags = flags;
+    if (changed && flags && s->bt_queried && s->regs[0x100] != 0xea) {
+        rtw_bt_report(s, 2);
+        rtw_irq(s);
+    }
+    timer_mod(s->coex_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
+}
+
+/* rtw88/util.c issues byte-lane writes (notably 0xc0020038 for IQK). */
+static void rtw_lte_access(Rtw88 *s, unsigned base)
+{
+    uint8_t *ctrl = s->regs + base;
+    unsigned index = lduw_le_p(ctrl);
+
+    if (index < ARRAY_SIZE(s->lte)) {
+        if ((ctrl[3] & 0xc0) == 0xc0) {
+            for (unsigned i = 0; i < 4; i++) {
+                if (ctrl[2] & BIT(i)) {
+                    s->lte[index][i] = ctrl[4 + i];
+                }
+            }
+        } else if (ctrl[3] & BIT(7)) {
+            memcpy(ctrl + 8, s->lte[index], 4);
+        }
+    }
+}
+
+static void rtw_coex_cmd(Rtw88 *s, const uint8_t *cmd)
+{
+    /* coex.c consumes seven BT info bytes and eight MP response bytes. */
+    s->bt_flags = rtw_bt_flags(s);
+    switch (cmd[0]) {
+    case 0x61:
+        s->bt_queried = true;
+        if (s->bt_flags) {
+            rtw_bt_report(s, 1);
+        }
+        break;
+    case 0x67: {
+        uint8_t mp[10] = { 0x0b, 0, 1, cmd[1], cmd[2] };
+
+        switch (cmd[2]) {
+        case 0x00: /* Simulated patch revision */
+            mp[5] = 1;
+            break;
+        case 0x2b: /* chip_info.bt_desired_ver */
+            switch (s->id) {
+            case 0xc822:
+                mp[6] = 0x20;
+                break;
+            case 0xb822:
+                mp[6] = 0x06;
+                break;
+            case 0xc821:
+                mp[6] = 0x46;
+                break;
+            case 0x8821:
+                mp[6] = 0x62;
+                break;
+            case 0xd723:
+                mp[6] = 0x2f;
+                break;
+            case 0xb723:
+                mp[6] = 0x6d;
+                break;
+            case 0xb703:
+                mp[6] = 0x1c;
+                break;
+            }
+            break;
+        case 0x2d:
+            mp[5] = !!(s->bt_flags & BIT(2));
+            break;
+        case 0x32:
+            s->bt_lna = cmd[3];
+            break;
+        }
+        rtw_event(s, mp, sizeof(mp));
+        break;
+    }
+    case 0x73: {
+        uint8_t hid[10] = { 0x45, 0, 0x73, 6, cmd[1], 0,
+                            0xff, 0xff, 0xff, 0xff };
+        if (!cmd[1]) {
+            for (unsigned i = 3; i <= 4; i++) {
+                if (s->bt_flags & BIT(i + 8)) {
+                    hid[6 + hid[5]++] = i;
+                }
+            }
+        } else if (cmd[1] == 1) {
+            hid[5] = cmd[2];
+            hid[6] = 0;
+            memcpy(hid + 7, cmd[2] == 3 ? "KBD" : "MSE", 3);
+        } else {
+            break;
+        }
+        rtw_event(s, hid, sizeof(hid));
+        break;
+    }
     }
 }
 
@@ -440,12 +610,165 @@ static char *get_air_status(Object *obj, Error **errp)
     return air_json(obj, true);
 }
 
+static const char *const radio_keys[] = {
+    "interference", "rx-loss", "tx-loss", "coex-rate",
+};
+
+static AccessPoint *rtw_find_ap(Rtw88 *s, const uint8_t *mac)
+{
+    for (unsigned i = 0; i < s->air.count; i++) {
+        if (!memcmp(mac, s->air.ap[i].mac, 6)) {
+            return &s->air.ap[i];
+        }
+    }
+    return NULL;
+}
+
+static unsigned radio_channel(Rtw88 *s)
+{
+    AccessPoint *ap = rtw_find_ap(s, s->bssid);
+
+    return ap ? ap->channel : s->channel;
+}
+
+static bool coex_busy(Rtw88 *s)
+{
+    unsigned ch = radio_channel(s);
+
+    return ch && ch <= 14 && (s->bt_flags & 0xff);
+}
+
+static char *get_profile(Object *obj, Error **errp)
+{
+    Rtw88 *s = radio(obj);
+    g_autoptr(QDict) d = qdict_new();
+
+    for (unsigned i = 0; i < ARRAY_SIZE(radio_keys); i++) {
+        qdict_put_int(d, radio_keys[i], s->profile[i]);
+    }
+    qdict_put_int(d, "channel", radio_channel(s));
+    qdict_put_int(d, "wow", s->wow);
+    qdict_put_int(d, "remote-wake", s->remote_wake);
+    qdict_put_int(d, "wake-reason", s->regs[0x1c7]);
+    qdict_put_int(d, "bt-flags", s->bt_flags);
+    qdict_put_int(d, "effective-rate", coex_busy(s) ? s->profile[3] : 0);
+    qdict_put_int(d, "rx-drops", s->drops[0]);
+    qdict_put_int(d, "tx-drops", s->drops[1]);
+    return g_string_free(qobject_to_json(QOBJECT(d)), false);
+}
+
+static void set_profile(Object *obj, const char *value, Error **errp)
+{
+    Rtw88 *s = radio(obj);
+    unsigned profile[ARRAY_SIZE(radio_keys)];
+
+    if (!strcmp(value, "restore")) {
+        memcpy(profile, s->startup, sizeof(profile));
+    } else {
+        QObject *data = qobject_from_json(value, errp);
+        g_autoptr(QDict) d = qobject_to(QDict, data);
+
+        if (!data) {
+            return;
+        }
+        if (!d || qdict_size(d) != ARRAY_SIZE(radio_keys)) {
+            if (!d) {
+                qobject_unref(data);
+            }
+            error_setg(errp, "Expected all four radio settings");
+            return;
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(radio_keys); i++) {
+            int64_t n = qdict_get_try_int(d, radio_keys[i], -1);
+
+            if (n < 0 || n > (i == 3 ? 1000000 : 100)) {
+                error_setg(errp, "Invalid radio setting %s", radio_keys[i]);
+                return;
+            }
+            profile[i] = n;
+        }
+    }
+    if (!DEVICE(obj)->realized) {
+        memcpy(s->startup, profile, sizeof(profile));
+    }
+    if (s->profile[3] != profile[3]) {
+        memset(s->deadline, 0, sizeof(s->deadline));
+    }
+    memcpy(s->profile, profile, sizeof(profile));
+}
+
+/* Independent directional policers, kbit/s with one frame of burst credit. */
+static bool radio_drop(Rtw88 *s, bool tx, size_t len)
+{
+    unsigned rate = s->profile[3];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if ((s->profile[0] && g_random_int_range(0, 100) < s->profile[0]) ||
+        (s->profile[1 + tx] &&
+         g_random_int_range(0, 100) < s->profile[1 + tx])) {
+        s->drops[tx]++;
+        return true;
+    }
+    if (rate && coex_busy(s)) {
+        if (now < s->deadline[tx]) {
+            s->drops[tx]++;
+            return true;
+        }
+        s->deadline[tx] = now + DIV_ROUND_UP(len * 8000000ULL, rate);
+    } else {
+        s->deadline[tx] = 0;
+    }
+    return false;
+}
+
 static bool valid_channel(int64_t ch)
 {
     return (ch >= 1 && ch <= 14) ||
            (ch >= 36 && ch <= 64 && !(ch % 4)) ||
            (ch >= 100 && ch <= 144 && !(ch % 4)) ||
            (ch >= 149 && ch <= 165 && (ch % 4) == 1);
+}
+
+static bool rtw_asleep(Rtw88 *s)
+{
+    return (s->wow & s->remote_wake & 1) && runstate_check(RUN_STATE_SUSPENDED);
+}
+
+static void rtw_wake(Rtw88 *s, uint8_t reason)
+{
+    s->regs[0x1c7] = reason;
+    qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
+}
+
+static void set_wake_event(Object *obj, const char *value, Error **errp)
+{
+    Rtw88 *s = radio(obj);
+    static const struct {
+        const char *name;
+        uint8_t mask;
+        uint8_t reason;
+    } events[] = {
+        { "magic", BIT(2), 0x21 },
+        { "disconnect", BIT(7), 0x10 },
+        { "rekey-failure", BIT(6), 0x02 },
+        { "pattern", BIT(1), 0x23 },
+    };
+
+    if (!rtw_asleep(s)) {
+        error_setg(errp, "Guest has not armed WoWLAN and suspended");
+        return;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(events); i++) {
+        if (!strcmp(events[i].name, value) && (s->wow & events[i].mask)) {
+            rtw_wake(s, events[i].reason);
+            return;
+        }
+    }
+    if (!strcmp(value, "network") && (s->remote_wake & BIT(4))) {
+        rtw_wake(s, 0x55);
+        return;
+    }
+    error_setg(errp, "WoWLAN event not enabled by the guest");
 }
 
 static void set_air(Object *obj, const char *str, Error **errp)
@@ -554,6 +877,9 @@ static void set_air(Object *obj, const char *str, Error **errp)
              */
             const uint8_t lost[8] = { 0x36, 0, 0, 1 };
 
+            if (rtw_asleep(s) && (s->wow & BIT(7))) {
+                rtw_wake(s, 0x10);
+            }
             memcpy(deauth + 4, s->station, 6);
             memcpy(deauth + 10, old->mac, 6);
             memcpy(deauth + 16, old->mac, 6);
@@ -667,6 +993,68 @@ static void rtw_advertise(Rtw88 *s, const AccessPoint *ap, const uint8_t *sta)
     rtw_rx_frame(s, pkt, 36 + n + 4, ap->channel, ap->signal);
 }
 
+/*
+ * mac80211 provides the CCMP header and PN, hardware appends the MIC.
+ * Use OpenSSL for AES-CCM. Peers receive the protected MPDU for software
+ * verification by mac80211, including replay checks.
+ */
+static bool peer_ccmp(Rtw88 *s, uint8_t *frame, size_t len)
+{
+    bool qos = frame[0] & 0x80;
+    unsigned hdr = qos ? 26 : 24;
+    bool group = frame[4] & 1;
+    uint8_t aad[24], nonce[13];
+    const uint8_t *key = NULL;
+    EVP_CIPHER_CTX *ctx;
+    int out;
+    bool ok;
+
+    if ((frame[1] & 3) == 3 || len <= hdr + 8) {
+        return false;
+    }
+    const uint8_t *iv = frame + hdr;
+    uint8_t *data = frame + hdr + 8;
+    int size = len - hdr - 8;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(s->cam); i++) {
+        unsigned ctrl = lduw_le_p(s->cam[i]);
+
+        if ((ctrl & 0x805f) == (0x8010 | (group << 6) | (iv[3] >> 6)) &&
+            (group || !memcmp(frame + 4, s->cam[i] + 2, 6))) {
+            key = s->cam[i] + 8;
+            break;
+        }
+    }
+    if (!key) {
+        return false;
+    }
+    nonce[0] = qos ? frame[24] & 15 : 0;
+    memcpy(nonce + 1, frame + 10, 6);
+    stl_be_p(nonce + 7, ldl_le_p(iv + 4));
+    stw_be_p(nonce + 11, lduw_le_p(iv));
+    aad[0] = frame[0] & 0x8f;
+    aad[1] = frame[1] & (qos ? 0x47 : 0xc7);
+    memcpy(aad + 2, frame + 4, 18);
+    aad[20] = frame[22] & 15;
+    aad[21] = 0;
+    aad[22] = nonce[0];
+    aad[23] = 0;
+
+    ctx = EVP_CIPHER_CTX_new();
+    ok = ctx && EVP_EncryptInit_ex(ctx, EVP_aes_128_ccm(), NULL, NULL, NULL) &&
+         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
+                             sizeof(nonce), NULL) &&
+         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 8, NULL) &&
+         EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce) &&
+         EVP_EncryptUpdate(ctx, NULL, &out, NULL, size) &&
+         EVP_EncryptUpdate(ctx, NULL, &out, aad, qos ? 24 : 22) &&
+         EVP_EncryptUpdate(ctx, data, &out, data, size) && out == size &&
+         EVP_EncryptFinal_ex(ctx, data + size, &out) && !out &&
+         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 8, data + size);
+    EVP_CIPHER_CTX_free(ctx);
+    return ok;
+}
+
 /* One private Linux abstract socket per member, no shared host interfaces. */
 static void peer_send(Rtw88 *s, const uint8_t *frame, size_t length)
 {
@@ -677,6 +1065,12 @@ static void peer_send(Rtw88 *s, const uint8_t *frame, size_t length)
     }
     pkt[0] = s->channel;
     memcpy(pkt + 1, frame, length);
+    if ((frame[0] & 0x7f) == 8 && (frame[1] & 0x40)) {
+        if (length > sizeof(pkt) - 9 || !peer_ccmp(s, pkt + 1, length)) {
+            return;
+        }
+        length += 8;
+    }
     group_send(&s->peers, pkt, length + 1);
 }
 
@@ -696,6 +1090,10 @@ static void peer_read(void *opaque)
     if (pkt[1] != 0x80 && s->channel != pkt[0]) {
         return;
     }
+    if ((pkt[1] & 0x7f) == 8 && radio_drop(s, false, len - 1)) {
+        return;
+    }
+    s->rx_cipher = 0;
     rtw_rx_frame(s, pkt + 1, len + 3, pkt[0], -40);
     rtw_irq(s);
 }
@@ -823,16 +1221,6 @@ done:
     rtw_event(s, done, sizeof(done));
 }
 
-static AccessPoint *rtw_find_ap(Rtw88 *s, const uint8_t *mac)
-{
-    for (unsigned i = 0; i < s->air.count; i++) {
-        if (!memcmp(mac, s->air.ap[i].mac, 6)) {
-            return &s->air.ap[i];
-        }
-    }
-    return NULL;
-}
-
 static void rtw_tuned(void *opaque)
 {
     Rtw88 *s = opaque;
@@ -865,6 +1253,42 @@ static void rtw_heartbeat(void *opaque)
 
 static const uint8_t llc_hdr[] = { 0xaa, 0xaa, 3, 0, 0, 0 };
 
+/* wow.c maps the Ethernet mask to LLC offsets, skipping both MACs. */
+static bool rtw_match_wake_cam(Rtw88 *s, const uint8_t *frame, size_t len)
+{
+    unsigned type = is_broadcast_ether_addr(frame) ? BIT(26) :
+                    (frame[0] & 1) ? BIT(25) : BIT(24);
+
+    for (unsigned id = 0; id < 12; id++) {
+        uint32_t *entry = s->wake_cam + 8 * id;
+        uint16_t crc = 0xffff;
+        bool complete = true;
+
+        if (!(entry[4] & BIT(31)) || !(entry[4] & type)) {
+            continue;
+        }
+        for (unsigned i = 6; i < 128; i++) {
+            if (!(entry[i / 32] & BIT(i % 32))) {
+                continue;
+            }
+            if (i + 6 >= len) {
+                complete = false;
+                break;
+            }
+            uint8_t c = frame[i + 6];
+            for (unsigned j = 0; j < 8; j++) {
+                bool bit = ((crc >> 15) ^ (c >> j)) & 1;
+
+                crc = (crc << 1) ^ (bit ? 0x1021 : 0);
+            }
+        }
+        if (complete && (uint16_t)(crc ^ 0xffff) == (entry[4] & 0xffff)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static ssize_t rtw_receive(NetClientState *nc, const uint8_t *frame, size_t len)
 {
     Rtw88 *s = qemu_get_nic_opaque(nc);
@@ -874,6 +1298,27 @@ static ssize_t rtw_receive(NetClientState *nc, const uint8_t *frame, size_t len)
     if (!ap || (ap->security != OPEN_AP && !s->authorized) || len < 14 ||
         len > sizeof(pkt) - 22 ||
         (!(frame[0] & 1) && memcmp(frame, s->station, 6))) {
+        return len;
+    }
+    if (radio_drop(s, false, len)) {
+        return len;
+    }
+    if (rtw_asleep(s)) {
+        if ((s->wow & BIT(2)) && len >= 102) {
+            uint8_t magic[102];
+
+            memset(magic, 0xff, 6);
+            for (int i = 6; i < sizeof(magic); i += 6) {
+                memcpy(magic + i, s->station, 6);
+            }
+            if (memmem(frame, len, magic, sizeof(magic))) {
+                rtw_wake(s, 0x21);
+                return len;
+            }
+        }
+        if ((s->wow & BIT(1)) && rtw_match_wake_cam(s, frame, len)) {
+            rtw_wake(s, 0x23);
+        }
         return len;
     }
     memcpy(pkt + 4, frame, 6);
@@ -1082,6 +1527,9 @@ static void rtw_frame(Rtw88 *s, const uint8_t *frame, size_t len)
     }
     ap = rtw_find_ap(s, frame + 4);
     if (!ap) {
+        if ((frame[0] & 0x7f) == 8 && radio_drop(s, true, len)) {
+            return;
+        }
         peer_send(s, frame, len);
     }
     if (frame[0] == 0x40) {
@@ -1192,6 +1640,9 @@ static void rtw_frame(Rtw88 *s, const uint8_t *frame, size_t len)
         if ((frame[1] & 3) != 1 || len < off + 8 || len > sizeof(eth) ||
             memcmp(s->bssid, ap->mac, 6) || memcmp(frame + 10, s->station, 6) ||
             memcmp(frame + off, llc_hdr, sizeof(llc_hdr))) {
+            return;
+        }
+        if (radio_drop(s, true, len)) {
             return;
         }
         memcpy(eth, frame + 16, 6);
@@ -1430,6 +1881,20 @@ static void rtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         val = ldn_le_p(r + addr, size) & ~val;
     }
     stn_le_p(r + addr, size, val);
+    if (addr <= 0xaa && addr + size > 0xaa) {
+        /* Wi-Fi writes its own scoreboard and reads the BT scoreboard. */
+        r[0xaa] = s->bt_peer ? BIT(1) | !!(s->bt_flags & 0xff) : 0;
+        r[0xab] = 0;
+    }
+    if (addr == 0x76e && (val & BIT(2))) {
+        memset(r + 0x770, 0, 8);
+    }
+    if (addr <= 0x7c3 && addr + size > 0x7c3) {
+        rtw_lte_access(s, 0x7c0);
+    }
+    if (addr <= 0x1703 && addr + size > 0x1703) {
+        rtw_lte_access(s, 0x1700);
+    }
     /* After TX processing, rtw88 unmasks interrupts and can match CCX. */
     if (s->pci && (s->pending_reports || s->fw_events.length) &&
         ((addr == 0xb0 && (val & 1)) ||
@@ -1470,12 +1935,30 @@ static void rtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         memset(s->txptr, 0, sizeof(s->txptr));
     }
     /* CAM command and content registers, see rtw88/sec.c. */
+    /* wow.c stops RX DMA before replacing the firmware and pattern CAM. */
+    if (addr <= 0x286 && addr + size > 0x286) {
+        if (r[0x286] & BIT(2)) {
+            r[0x286] |= BIT(1);
+        } else {
+            r[0x286] &= ~BIT(1);
+        }
+    }
+    if (addr <= 0x69b && addr + size > 0x69b && (r[0x69b] & BIT(7))) {
+        if (r[0x69b] & BIT(6)) {
+            memset(s->wake_cam, 0, sizeof(s->wake_cam));
+        } else if (r[0x69a] & 1) {
+            s->wake_cam[r[0x699]] = ldl_le_p(r + 0x69c);
+        } else {
+            stl_le_p(r + 0x69c, s->wake_cam[r[0x699]]);
+        }
+        r[0x69b] &= ~BIT(7);
+    }
     if (addr <= 0x673 && addr + size > 0x673) {
         unsigned cmd = ldl_le_p(r + 0x670);
         unsigned index = (cmd >> 3) & 31;
         if (cmd & (1U << 30)) {
             memset(s->cam, 0, sizeof(s->cam));
-        } else if ((cmd & (1U << 16)) && index < 4) {
+        } else if ((cmd & (1U << 16)) && index < ARRAY_SIZE(s->cam)) {
             memcpy(s->cam[index] + (cmd & 7) * 4, r + 0x674, 4);
         }
         r[0x673] &= ~0x80;
@@ -1498,7 +1981,20 @@ static void rtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         rtw_h2c(s);
     }
     if (addr >= 0x1d0 && addr <= 0x1dc && !(addr & 3)) {
-        if (size == 4 && s->id == 0xc822 && (val & 0xff) == 0x6d) {
+        if (size == 4 && (val & 0xff) == 0x80) {
+            s->wow = val >> 8;
+            if (s->wow & 1) {
+                r[0x1c7] = 0;
+            } else {
+                r[0x122] &= ~1;
+                r[0x286] &= ~6;
+            }
+        } else if (size == 4 && (val & 0xff) == 0x81) {
+            s->remote_wake = val >> 8;
+        } else if (size == 4 && ((val & 0xff) == 0x61 || (val & 0xff) == 0x67 ||
+                          (val & 0xff) == 0x73)) {
+            rtw_coex_cmd(s, r + addr);
+        } else if (size == 4 && s->id == 0xc822 && (val & 0xff) == 0x6d) {
             /* rtw8822c_rfk_handshake waits on both start and finish. */
             r[0x49c] |= BIT(0);
         } else if (size == 4 && (val & 0xff) == 0x40) {
@@ -1615,8 +2111,11 @@ static void rtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     if (addr == 0x1bfc) {
         stl_le_p(r + 0x1bfc, 0x84000000);
     }
-    if (size == 4 && (addr == 0xc90 || addr == 0x840) &&
-        ((val >> 20) & 0xff) == 0x18 && valid_channel(val & 0xff) &&
+    /* rtw_phy_write_rf_reg_mix uses direct RF_CFGCH writes on 8822C. */
+    if (size == 4 &&
+        ((s->id == 0xc822 && addr == 0x3c60) ||
+         ((addr == 0xc90 || addr == 0x840) && ((val >> 20) & 0xff) == 0x18)) &&
+        valid_channel(val & 0xff) &&
         (!single_band(s) || (val & 0xff) <= 14)) {
         s->channel = val;
         /*
@@ -1762,6 +2261,9 @@ static void rtw_net_init(Rtw88 *s, DeviceState *dev, unsigned mac_offset)
     }
     map[0xca] = s->id == 0xb822 ? 3 : 0;
     map[8] = map[0xe] = 0;
+    map[0xc1] = s->bt_peer ? 0x20 : 0;
+    map[0xc3] = s->bt_peer && single_band(s) ? 1 : 0;
+    s->coex_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, rtw_coex_tick, s);
     memcpy(map + mac_offset, s->conf.macaddr.a, 6);
     memset(s->efuse, 0xff, sizeof(s->efuse));
     for (unsigned off = 0; off < sizeof(map); off += 8) {
@@ -1834,6 +2336,7 @@ static void rtw_net_exit(Rtw88 *s)
     group_close(&s->peers);
     timer_free(s->announce);
     rtw_clear_reports(s);
+    timer_free(s->coex_timer);
     timer_free(s->tx_report);
     timer_free(s->tune);
     timer_free(s->beacon);
@@ -1849,6 +2352,7 @@ static void rtw_exit(PCIDevice *pci)
 
 static const Property rtw_props[] = {
     DEFINE_PROP_STRING("chip", RtwPCI, radio.chip),
+    DEFINE_PROP_STRING("bt-peer", RtwPCI, radio.bt_peer),
     DEFINE_PROP_STRING("group", RtwPCI, radio.peers.group),
     DEFINE_NIC_PROPERTIES(RtwPCI, radio.conf),
 };
@@ -1858,10 +2362,23 @@ static const VMStateDescription vmstate_rtw = {
     .unmigratable = true,
 };
 
+static void rtw_pci_reset_hold(Object *obj, ResetType type)
+{
+    Rtw88 *s = radio(obj);
+
+    /* wow.c reads the wake reason before switching back to normal firmware. */
+    if (type != RESET_TYPE_WAKEUP || !(s->wow & s->remote_wake & 1)) {
+        rtw_reset(DEVICE(obj));
+    }
+}
+
 static void rtw_class_init(ObjectClass *klass, const void *data)
 {
     PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
     DeviceClass *dc = DEVICE_CLASS(klass);
+    object_class_property_add_str(klass, "wake-event", NULL, set_wake_event);
+    object_class_property_add_str(klass, "radio-profile", get_profile,
+                                  set_profile);
     object_class_property_add_str(klass, "air", get_air, set_air);
     object_class_property_add_str(klass, "air-status", get_air_status, NULL);
     object_class_property_add_str(klass, "air-file", NULL, set_air_file);
@@ -1871,7 +2388,7 @@ static void rtw_class_init(ObjectClass *klass, const void *data)
     pc->realize = rtw_realize;
     pc->exit = rtw_exit;
     dc->vmsd = &vmstate_rtw;
-    device_class_set_legacy_reset(dc, rtw_reset);
+    RESETTABLE_CLASS(klass)->phases.hold = rtw_pci_reset_hold;
     device_class_set_props(dc, rtw_props);
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
 }
@@ -2056,6 +2573,7 @@ static void rtw_usb_unrealize(USBDevice *dev)
 
 static const Property usb_props[] = {
     DEFINE_PROP_STRING("chip", RtwUSB, radio.chip),
+    DEFINE_PROP_STRING("bt-peer", RtwUSB, radio.bt_peer),
     DEFINE_PROP_STRING("group", RtwUSB, radio.peers.group),
     DEFINE_NIC_PROPERTIES(RtwUSB, radio.conf),
 };
@@ -2073,6 +2591,9 @@ static void rtw_usb_class_init(ObjectClass *klass, const void *data)
     USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    object_class_property_add_str(klass, "wake-event", NULL, set_wake_event);
+    object_class_property_add_str(klass, "radio-profile", get_profile,
+                                  set_profile);
     object_class_property_add_str(klass, "air", get_air, set_air);
     object_class_property_add_str(klass, "air-status", get_air_status, NULL);
     object_class_property_add_str(klass, "air-file", NULL, set_air_file);
@@ -2349,15 +2870,29 @@ static void rtw_sd_exit(DeviceState *dev)
 
 static const Property sd_props[] = {
     DEFINE_PROP_STRING("chip", RtwSD, radio.chip),
+    DEFINE_PROP_STRING("bt-peer", RtwSD, radio.bt_peer),
     DEFINE_PROP_STRING("group", RtwSD, radio.peers.group),
     DEFINE_NIC_PROPERTIES(RtwSD, radio.conf),
 };
+
+static void rtw_sd_reset_hold(Object *obj, ResetType type)
+{
+    Rtw88 *s = radio(obj);
+
+    /* rtw_sdio_suspend requests MMC_PM_KEEP_POWER for the function. */
+    if (type != RESET_TYPE_WAKEUP || !(s->wow & s->remote_wake & 1)) {
+        rtw_sd_reset(DEVICE(obj));
+    }
+}
 
 static void rtw_sd_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     SDCardClass *sc = SD_BUS_DEVICE_CLASS(klass);
 
+    object_class_property_add_str(klass, "wake-event", NULL, set_wake_event);
+    object_class_property_add_str(klass, "radio-profile", get_profile,
+                                  set_profile);
     object_class_property_add_str(klass, "air", get_air, set_air);
     object_class_property_add_str(klass, "air-status", get_air_status, NULL);
     object_class_property_add_str(klass, "air-file", NULL, set_air_file);
@@ -2366,7 +2901,7 @@ static void rtw_sd_class_init(ObjectClass *klass, const void *data)
     dc->unrealize = rtw_sd_exit;
     dc->vmsd = &vmstate_sd_radio;
     device_class_set_props(dc, sd_props);
-    device_class_set_legacy_reset(dc, rtw_sd_reset);
+    RESETTABLE_CLASS(klass)->phases.hold = rtw_sd_reset_hold;
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
     sc->do_command = rtw_sd_cmd;
     sc->set_voltage = sd_voltage;
