@@ -153,6 +153,8 @@ class WirelessTest(QemuSystemTest):
             '-device', 'rtw88-pcie,id=wlan0,chip=8822ce',
             '-device', 'rtw88-usb,id=wlan1,chip=8821cu,bus=x.0',
             '-device', 'rtw88-sdio,id=wlan2,chip=8723ds',
+            '-chardev', 'rtw88-h5,id=h5,path=8723ds:028800000002:test',
+            '-device', 'pci-serial,chardev=h5',
             '-device', 'rtw88-bt,id=bt-wlan0,chip=8822ce,bus=x.0')
         self.vm.launch()
         radios = [dict(path=f'/machine/peripheral/wlan{i}', property='air')
@@ -165,6 +167,15 @@ class WirelessTest(QemuSystemTest):
             self.assertEqual(len(read(radio)), count)
         bt = dict(path='/machine/peripheral/bt-wlan0', property='sensor')
         self.assertEqual(read(bt), {'battery': 85, 'temperature': 2350})
+        serial = dict(path='/chardevs/h5', property='sensor')
+        self.assertEqual(read(serial), read(bt))
+        for endpoint in (bt, serial):
+            peers = {**endpoint, 'property': 'peripherals'}
+            self.assertEqual([p['id'] for p in read(peers)], [2, 3, 4, 5])
+            self.vm.cmd('qom-set', value='forget-3', **peers)
+            self.assertIn('error', self.vm.qmp('qom-set', value='keyboard',
+                                               **peers))
+            self.assertEqual(read({**endpoint, 'property': 'radio-events'}), [])
         changed = {'battery': 0, 'temperature': -4000}
         self.vm.cmd('qom-set', value=json.dumps(changed), **bt)
         for key, value in [('battery', 101), ('temperature', 12501)]:
@@ -183,6 +194,7 @@ class WirelessTest(QemuSystemTest):
         self.vm.cmd('system_reset')
         self.vm.event_wait('RESET')
         self.assertEqual(read(bt), changed)
+        self.assertEqual(read(serial), {'battery': 85, 'temperature': 2350})
         self.assertEqual(read(radios[0]), edited)
         self.assertEqual(read(radios[1]), original)
         self.vm.cmd('qom-set', value=json.dumps(original), **radios[0])
