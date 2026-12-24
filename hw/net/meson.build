@@ -5,7 +5,7 @@ system_ss.add(when: 'CONFIG_NE2000_COMMON', if_true: files('ne2000.c'))
 # PCI network cards
 if host_os == 'linux'
   system_ss.add(when: ['CONFIG_PCI_EXPRESS', 'CONFIG_USB', 'CONFIG_SD'],
-                if_true: files('rtw88.c'))
+                if_true: [files('rtw88.c'), dependency('libcrypto')])
 endif
 system_ss.add(when: 'CONFIG_NE2000_PCI', if_true: files('ne2000-pci.c'))
 system_ss.add(when: 'CONFIG_EEPRO100_PCI', if_true: files('eepro100.c'))

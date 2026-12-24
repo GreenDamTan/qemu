@@ -38,6 +38,7 @@ struct RtwBT {
     uint64_t address;
     uint8_t name[248], class[3], scan;
     uint8_t adv[32], scan_rsp[32];
+    uint16_t air_tx, air_rx;
     bool changed, advertising, scanning, connected, random;
     bool active_scan, filter_duplicates;
     uint8_t seen[64][43];
@@ -595,6 +596,7 @@ static char *history(Object *obj, Error **errp)
 
 static void scan_report(RtwBT *s, const uint8_t *report, unsigned n)
 {
+    s->air_rx++;
     if (s->filter_duplicates) {
         for (unsigned i = 0; i < s->seen_count; i++) {
             if (!memcmp(s->seen[i], report, n - 1)) {
@@ -652,6 +654,7 @@ static void advertise(void *opaque)
             if (s->changed) {
                 remember(s, report, true);
             }
+            s->air_tx++;
             group_send(&s->peers, report, 12 + data[0]);
         }
         s->changed = false;
@@ -685,6 +688,7 @@ static void l2_reply(RtwBT *s, int id, int cid, const uint8_t *data,
     GByteArray *msg = g_byte_array_sized_new(n + 8);
     g_byte_array_append(msg, hdr, 8);
     g_byte_array_append(msg, data, n);
+    s->air_rx++;
     g_queue_push_tail(&s->acl, msg);
     if (s->uart) {
         timer_mod(s->uart, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
@@ -1069,6 +1073,7 @@ static void acl_request(RtwBT *s, uint8_t *buf, unsigned len)
     if (!id || id >= ARRAY_SIZE(s->links)) {
         return;
     }
+    s->air_tx++;
     done[1] = id;
     if (len >= 8 && s->links[id].up && lduw_le_p(buf + 2) == len - 4 &&
         lduw_le_p(buf + 4) == len - 8) {
@@ -1209,6 +1214,34 @@ static void operate_peer(Object *obj, const char *value, Error **errp)
     error_setg(errp, "HID interrupt channel is not connected");
 }
 
+/* Internal snapshot for the Wi-Fi firmware coex mailbox. */
+static char *coex_state(Object *obj, Error **errp)
+{
+    RtwBT *s = RTW_BT(obj);
+    unsigned flags = BIT(8);
+
+    if (s->connected) {
+        flags |= BIT(0);
+    }
+    if (s->scanning || s->advertising) {
+        flags |= BIT(2);
+    }
+    for (unsigned i = 2; i < ARRAY_SIZE(s->links); i++) {
+        if (s->links[i].up) {
+            flags |= BIT(0) | BIT(i + 8);
+            if (i == 3 || i == 4) {
+                flags |= BIT(5);
+            } else if (i == 5) {
+                flags |= BIT(6);
+                if (s->links[i].playing) {
+                    flags |= BIT(3);
+                }
+            }
+        }
+    }
+    return g_strdup_printf("%u:%u:%u", flags, s->air_tx, s->air_rx);
+}
+
 static bool radio_open(RtwBT *s, Error **errp)
 {
     if (!s->chip ||
@@ -1220,6 +1253,7 @@ static bool radio_open(RtwBT *s, Error **errp)
         !group_init(&s->peers, "bt", receive_adv, s, errp)) {
         return false;
     }
+    object_property_add_str(OBJECT(s), "coex-state", coex_state, NULL);
     object_property_add_str(OBJECT(s), "radio-events", history, NULL);
     snprintf((char *)s->name, sizeof(s->name), "RTL%s Bluetooth", s->chip);
     object_property_add_str(OBJECT(s), "sensor", get_sensor, set_sensor);
@@ -1455,6 +1489,8 @@ static bool h5_open(Chardev *chr, ChardevBackend *backend, Error **errp)
     object_property_add_alias(OBJECT(h), "peripherals", OBJECT(s),
                               "peripherals");
     object_property_add_alias(OBJECT(h), "sensor", OBJECT(s), "sensor");
+    object_property_add_alias(OBJECT(h), "coex-state", OBJECT(s),
+                              "coex-state");
     object_property_add_alias(OBJECT(h), "radio-events", OBJECT(s),
                               "radio-events");
     return true;
