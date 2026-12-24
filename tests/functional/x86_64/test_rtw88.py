@@ -10,6 +10,31 @@ from qemu_test import QemuSystemTest
 
 
 class WirelessTest(QemuSystemTest):
+    def test_wake_pmbase(self):
+        for keep in (False, True):
+            with QEMUQtestMachine(self.qemu_bin) as vm:
+                vm.add_args('-machine', 'q35', '-nodefaults', '-S')
+                if keep:
+                    vm.add_args('-global', 'ICH9-LPC.x-s3-keep-pmbase=on')
+                vm.launch()
+
+                def base():
+                    vm.qtest('outl 0xcf8 0x8000f840')
+                    return int(vm.qtest('inl 0xcfc').split()[1], 0)
+
+                self.assertEqual(base(), 1)
+                vm.qtest('outl 0xcfc 0x701')
+                vm.qtest('outl 0xcf8 0x8000f844')
+                vm.qtest('outb 0xcfc 0x80')
+                vm.qtest('outw 0x704 0x2401')
+                vm.event_wait('SUSPEND', timeout=3)
+                vm.cmd('system_wakeup')
+                vm.event_wait('WAKEUP', timeout=3)
+                self.assertEqual(base(), 0x701 if keep else 1)
+                vm.cmd('system_reset')
+                vm.event_wait('RESET', timeout=3)
+                self.assertEqual(base(), 1)
+
     def test_thermal_meter(self):
         for chip in ('8723de', '8812ae', '8821ae', '8814ae',
                      '8821ce', '8822be', '8822ce'):

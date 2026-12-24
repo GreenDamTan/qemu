@@ -593,8 +593,35 @@ static void ich9_lpc_config_write(PCIDevice *d,
     }
 }
 
-static void ich9_lpc_reset(DeviceState *qdev)
+/*
+ * Some firmware resumes directly into the OS without reprogramming
+ * PMBASE. Opt in to retaining the existing mapping across S3 only.
+ * A cold reset must still leave ACPI decoding disabled.
+ */
+static void ich9_lpc_reset_enter(Object *obj, ResetType type)
 {
+    ICH9LPCState *lpc = ICH9_LPC_DEVICE(obj);
+
+    if (type == RESET_TYPE_WAKEUP && lpc->keep_s3_pmbase) {
+        lpc->s3_pmbase = pci_get_long(lpc->d.config + ICH9_LPC_PMBASE);
+        lpc->s3_acpi_ctrl = lpc->d.config[ICH9_LPC_ACPI_CTRL];
+    }
+}
+
+static void ich9_lpc_reset_exit(Object *obj, ResetType type)
+{
+    ICH9LPCState *lpc = ICH9_LPC_DEVICE(obj);
+
+    if (type == RESET_TYPE_WAKEUP && lpc->keep_s3_pmbase) {
+        pci_set_long(lpc->d.config + ICH9_LPC_PMBASE, lpc->s3_pmbase);
+        lpc->d.config[ICH9_LPC_ACPI_CTRL] = lpc->s3_acpi_ctrl;
+        ich9_lpc_pmbase_sci_update(lpc);
+    }
+}
+
+static void ich9_lpc_reset_hold(Object *obj, ResetType type)
+{
+    DeviceState *qdev = DEVICE(obj);
     PCIDevice *d = PCI_DEVICE(qdev);
     ICH9LPCState *lpc = ICH9_LPC_DEVICE(d);
     uint32_t rcba_old = pci_get_long(d->config + ICH9_LPC_RCBA);
@@ -836,6 +863,7 @@ static const VMStateDescription vmstate_ich9_lpc = {
 };
 
 static const Property ich9_lpc_properties[] = {
+    DEFINE_PROP_BOOL("x-s3-keep-pmbase", ICH9LPCState, keep_s3_pmbase, false),
     DEFINE_PROP_BOOL("noreboot", ICH9LPCState, pin_strap.spkr_hi, false),
     DEFINE_PROP_BOOL("smm-compat", ICH9LPCState, pm.smm_compat, false),
     DEFINE_PROP_BOOL("smm-enabled", ICH9LPCState, pm.smm_enabled, false),
@@ -893,7 +921,9 @@ static void ich9_lpc_class_init(ObjectClass *klass, const void *data)
     AcpiDevAmlIfClass *amldevc = ACPI_DEV_AML_IF_CLASS(klass);
 
     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
-    device_class_set_legacy_reset(dc, ich9_lpc_reset);
+    RESETTABLE_CLASS(klass)->phases.enter = ich9_lpc_reset_enter;
+    RESETTABLE_CLASS(klass)->phases.hold = ich9_lpc_reset_hold;
+    RESETTABLE_CLASS(klass)->phases.exit = ich9_lpc_reset_exit;
     k->realize = ich9_lpc_realize;
     dc->vmsd = &vmstate_ich9_lpc;
     device_class_set_props(dc, ich9_lpc_properties);
