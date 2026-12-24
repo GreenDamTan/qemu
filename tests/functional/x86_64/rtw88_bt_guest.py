@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run as root in an isolated Linux guest with two powered-down radios.
+
+Use USB hci0 and H5 hci1 in the same otherwise empty radio group.
+Attach hci1 with hciattach before running this script with python3.
+"""
+
+import ctypes
+import select
+import socket
+import struct
+import time
+
+
+def bind(i):
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+    # sockaddr_hci with HCI_CHANNEL_USER for exclusive test access.
+    a = struct.pack("HHH", socket.AF_BLUETOOTH, i, 1)
+    lib = ctypes.CDLL(None, use_errno=True)
+    if lib.bind(s.fileno(), a, len(a)):
+        raise OSError(ctypes.get_errno())
+    s.settimeout(3)
+    return s
+
+
+def cmd(s, op, h="", err=0):
+    p = bytes.fromhex(h)
+    s.send(struct.pack("<BHB", 1, op, len(p)) + p)
+    while True:
+        d = s.recv(1000)
+        if d[:2] == bytes([4, 14]):
+            assert d[6] == err, (hex(op), d.hex())
+            return d[7:]
+        if d[:2] == bytes([4, 15]):
+            assert d[3] == err, (hex(op), d.hex())
+            return
+
+
+a, b = bind(0), bind(1)
+for s in [a, b]:
+    cmd(s, 0xC03)
+    print("ADDR", cmd(s, 0x1009).hex())
+
+
+def reports(s, t):
+    end = time.monotonic() + t
+    out = []
+    while (
+        time.monotonic() < end
+        and select.select([s], [], [], max(0, end - time.monotonic()))[0]
+    ):
+        d = s.recv(1000)
+        if d[1] == 62:
+            out.append(d[5])
+    return out
+
+
+def payload(s, op, h):
+    data = bytes([len(h) // 2]) + bytes.fromhex(h)
+    cmd(s, op, data.ljust(32, bytes(1)).hex())
+
+
+payload(a, 0x2008, "020106")
+payload(a, 0x2009, "03094142")
+cmd(a, 0x200A, "01")
+cmd(b, 0x200B, "00100010000000")
+cmd(b, 0x200C, "0101")
+r = reports(b, 1.1)
+print("PASSIVE", r)
+assert sorted(r) == [0, 0]
+print(1, "passive duplicates")
+cmd(b, 0x200B, "01100010000000", 12)
+cmd(b, 0x200C, "0000")
+cmd(b, 0x200B, "01100010000000")
+cmd(b, 0x200C, "0101")
+r = reports(b, 0.85)
+assert sorted(r) == [0, 0, 4], r
+print(2, "active scan")
+payload(a, 0x2008, "020105")
+assert reports(b, 0.6) == [0]
+print(3, "changed payload")
+cmd(a, 0x200A, "00")
+cmd(a, 0x2006, "a000a0000300000000000000000700")
+cmd(a, 0x200A, "01")
+assert reports(b, 0.45) == [3]
+print(4, "non scannable")
+cmd(b, 0x200C, "0100")
+assert reports(b, 0.51).count(3) >= 4
+print(5, "100ms interval")
+cmd(b, 0x200C, "0000")
+cmd(a, 0x200A, "00")
+cmd(b, 0x200B, "01100011000000", 18)
+cmd(b, 0x200B, "01030003000000", 18)
+cmd(b, 0x200C, "0102", 18)
+print(6, "scan limits")
+cmd(a, 0x2006, "a00090000300000000000000000700", 18)
+cmd(a, 0x2006, "a000a0000300000000000000000000", 18)
+cmd(a, 0x200A, "02", 18)
+print(7, "invalid advertising")
+cmd(a, 0x2006, "a000a0000201000000000000000700")
+cmd(a, 0x200A, "01", 18)
+cmd(a, 0x2005, "1122334455c1")
+cmd(a, 0x200A, "01")
+cmd(a, 0x2005, "1122334455c2", 12)
+cmd(b, 0x200C, "0101")
+assert sorted(reports(b, 0.65)) == [0, 2, 4]
+print(8, "random scannable")
+cmd(a, 0xC03)
+cmd(b, 0xC03)
+cmd(b, 0x200C, "0101")
+assert reports(b, 0.7) == [0]
+cmd(b, 0x200C, "0000")
+print(9, "controller reset")
+cmd(a, 0xC1A, "03")
+cmd(a, 0xC1A, "04", 18)
+assert cmd(a, 0xC19) == bytes([3])
+print(10, "classic scan")
+
+
+def connect(s):
+    cmd(s, 0x200D, "10001000000001000011880200180028000000f40100000000")
+    d = s.recv(1000)
+    assert d[1] == 62 and d[4] == 0, d.hex()
+
+
+def att(s, h, expected):
+    p = bytes.fromhex(h)
+    s.send(struct.pack("<BHHHH", 2, 1, 4 + len(p), len(p), 4) + p)
+    if not expected:
+        return
+    while True:
+        d = s.recv(1024)
+        if d[0] == 2:
+            break
+    assert d[9:].hex() == expected, (h, d.hex(), expected)
+
+
+connect(b)
+att(b, "020002", "031700")
+att(b, "0a0300", "0b5254572053656e736f72")
+print(11, "H5 MTU+name")
+att(b, "100100ffff0028", "1106010003000018040007000f1808000b001a18")
+print(12, "service groups")
+att(b, "100100ffff0328", "0110010010")
+att(b, "100100ffff0128", "011001000a")
+print(13, "unsupported and absent groups")
+att(b, "040000ffff", "0104000001")
+att(b, "08090007000328", "0108090001")
+print(14, "handle ranges")
+att(b, "080100fffffb349b5f8000008000100000192a0000", "0903060055")
+print(15, "128-bit UUID")
+att(b, "12070001", "011207000d")
+att(b, "120b000200", "01120b0013")
+att(b, "12060000", "0112060003")
+print(16, "CCC errors")
+att(b, "5207000100", None)
+att(b, "0a0700", "0b0100")
+att(b, "0a0b00", "0b0000")
+print(17, "write command")
+cmd(b, 0x406, "010013")
+assert b.recv(1024)[1] == 5
+connect(b)
+att(b, "0a0700", "0b0000")
+print(18, "reconnect")
+connect(a)
+att(a, "0a0a00", "0b2e09")
+att(a, "120b000100", "13")
+att(b, "0a0b00", "0b0000")
+print(19, "USB isolation")
+att(a, "0407000b00", "05010700022908000028090003280a006e2a0b000229")
+att(a, "0a", "010a000004")
+print(20, "descriptor enumeration and malformed read")
+print("PASS")
