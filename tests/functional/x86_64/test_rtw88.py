@@ -150,6 +150,30 @@ class WirelessTest(QemuSystemTest):
                 result = vm.qtest(f'readb {addr}')
                 self.assertEqual(int(result.split()[1], 0), value)
 
+    def test_coex_mailbox(self):
+        with QEMUQtestMachine(self.qemu_bin) as vm:
+            vm.add_args('-machine', 'q35', '-nodefaults', '-S',
+                        '-device', 'rtw88-pcie,id=wlan0,chip=8822ce,addr=4')
+            vm.launch()
+            for reg, value in [(0x18, 0xe0000000), (4, 6)]:
+                vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
+                vm.qtest(f'outl 0xcfc {value}')
+            # Firmware commands span the main and extended mailbox.
+            for low, high in [(0x03206160, 0x1111), (0xc10b69, 0),
+                              (0x03020166, 0), (0x462, 0), (0x163, 0),
+                              (0x11000d69, 0x443322)]:
+                vm.qtest(f'writel 0xe00001f0 {high}')
+                vm.qtest(f'writel 0xe00001d0 {low}')
+            state = json.loads(vm.cmd('qom-get',
+                                      path='/machine/peripheral/wlan0',
+                                      property='radio-profile'))
+            self.assertEqual(state['tdma'], 0x1111032061)
+            self.assertEqual(state['tdma-slot'], 0xc1)
+            self.assertEqual(state['toggle-a'], 0x44332211)
+            self.assertEqual(state['coex-channel'], 0x030201)
+            self.assertEqual(state['bt-power'], 4)
+            self.assertEqual(state['bt-ignore'], 1)
+
     def test_scan_channels(self):
         with QEMUQtestMachine(self.qemu_bin) as vm:
             vm.add_args('-machine', 'q35', '-nodefaults', '-S',
