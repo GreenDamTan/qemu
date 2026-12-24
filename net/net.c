@@ -633,7 +633,10 @@ int qemu_can_send_packet(NetClientState *sender)
 {
     int vm_running = runstate_is_running();
 
-    if (!vm_running) {
+    if (!vm_running &&
+        (!runstate_check(RUN_STATE_SUSPENDED) || !sender->peer ||
+         !sender->peer->info->can_wake ||
+         !sender->peer->info->can_wake(sender->peer))) {
         return 0;
     }
 

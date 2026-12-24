@@ -117,6 +117,7 @@ typedef struct Rtw88 {
     int auth_fd;
     int64_t next_start;
     uint32_t wake_cam[256];
+    bool wake_rx;
     uint8_t wow, remote_wake;
     uint8_t regs[0x10000];
     uint8_t dbi[4096];
@@ -132,6 +133,9 @@ struct RtwUSB {
     USBDevice parent_obj;
     Rtw88 radio;
     USBDesc desc;
+    USBDescDevice high;
+    USBDescConfig config;
+    bool resuming;
 };
 
 struct RtwSD {
@@ -1359,10 +1363,22 @@ static ssize_t rtw_receive(NetClientState *nc, const uint8_t *frame, size_t len)
     return len;
 }
 
+static bool rtw_can_wake(NetClientState *nc)
+{
+    Rtw88 *s = qemu_get_nic_opaque(nc);
+
+    /*
+     * QEMU normally stops network delivery in S3. Only opt in for an
+     * armed receive filter. Manually triggered events use a separate path.
+     */
+    return s->wake_rx && rtw_asleep(s) && (s->wow & (BIT(1) | BIT(2)));
+}
+
 static NetClientInfo rtw_net = {
     .type = NET_CLIENT_DRIVER_NIC,
     .size = sizeof(NICState),
     .receive = rtw_receive,
+    .can_wake = rtw_can_wake,
 };
 
 static void rtw_auth_close(Rtw88 *s)
@@ -1981,6 +1997,10 @@ static void rtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         rtw_h2c(s);
     }
     if (addr >= 0x1d0 && addr <= 0x1dc && !(addr & 3)) {
+        /* Disarming either WoW command ends the USB resume window. */
+        if (s->usb && size == 4 && (val & 0xfe) == 0x80 && !(val & BIT(8))) {
+            RTW_USB(s->usb)->resuming = false;
+        }
         if (size == 4 && (val & 0xff) == 0x80) {
             s->wow = val >> 8;
             if (s->wow & 1) {
@@ -2352,6 +2372,7 @@ static void rtw_exit(PCIDevice *pci)
 
 static const Property rtw_props[] = {
     DEFINE_PROP_STRING("chip", RtwPCI, radio.chip),
+    DEFINE_PROP_BOOL("wake-rx", RtwPCI, radio.wake_rx, false),
     DEFINE_PROP_STRING("bt-peer", RtwPCI, radio.bt_peer),
     DEFINE_PROP_STRING("group", RtwPCI, radio.peers.group),
     DEFINE_NIC_PROPERTIES(RtwPCI, radio.conf),
@@ -2543,9 +2564,15 @@ static void rtw_usb_realize(USBDevice *dev, Error **errp)
         if (!s->chip || !strcmp(s->chip, models[i].name)) {
             s->id = models[i].id;
             s->usb = dev;
+            u->high = usb_high;
+            u->config = usb_high.confs[0];
+            u->high.confs = &u->config;
+            if (s->wake_rx && s->id == 0xc822) {
+                u->config.bmAttributes |= USB_CFG_ATT_WAKEUP;
+            }
             u->desc = (USBDesc) {
                 .id = { 0xbda, models[i].pid, 0x200, 1, 2, 3 },
-                .high = &usb_high, .str = usb_str,
+                .high = &u->high, .str = usb_str,
             };
             dev->usb_desc = &u->desc;
             usb_desc_create_serial(dev);
@@ -2561,8 +2588,27 @@ static void rtw_usb_realize(USBDevice *dev, Error **errp)
     error_setg(errp, "Unknown RTW88 USB chipset %s", s->chip);
 }
 
+static void rtw_usb_reset_hold(Object *obj, ResetType type)
+{
+    RtwUSB *u = RTW_USB(obj);
+
+    u->resuming = type == RESET_TYPE_WAKEUP &&
+                  (u->radio.wow & u->radio.remote_wake & 1);
+}
+
 static void rtw_usb_reset(USBDevice *dev)
 {
+    RtwUSB *u = RTW_USB(dev);
+
+    /*
+     * An armed radio stays powered while xHCI restores
+     * the USB port. Keep association and wake reason until wow.c resumes.
+     * Manual wake works even when wake-rx blocks network input.
+     * Ordinary bus resets still reset the radio.
+     */
+    if (u->resuming && (u->radio.wow & u->radio.remote_wake & 1)) {
+        return;
+    }
     rtw_reset(DEVICE(dev));
 }
 
@@ -2573,6 +2619,7 @@ static void rtw_usb_unrealize(USBDevice *dev)
 
 static const Property usb_props[] = {
     DEFINE_PROP_STRING("chip", RtwUSB, radio.chip),
+    DEFINE_PROP_BOOL("wake-rx", RtwUSB, radio.wake_rx, false),
     DEFINE_PROP_STRING("bt-peer", RtwUSB, radio.bt_peer),
     DEFINE_PROP_STRING("group", RtwUSB, radio.peers.group),
     DEFINE_NIC_PROPERTIES(RtwUSB, radio.conf),
@@ -2601,6 +2648,7 @@ static void rtw_usb_class_init(ObjectClass *klass, const void *data)
     uc->realize = rtw_usb_realize;
     uc->unrealize = rtw_usb_unrealize;
     uc->handle_reset = rtw_usb_reset;
+    RESETTABLE_CLASS(klass)->phases.hold = rtw_usb_reset_hold;
     uc->handle_data = rtw_usb_data;
     uc->handle_control = rtw_usb_control;
     uc->handle_attach = usb_desc_attach;
@@ -2870,6 +2918,7 @@ static void rtw_sd_exit(DeviceState *dev)
 
 static const Property sd_props[] = {
     DEFINE_PROP_STRING("chip", RtwSD, radio.chip),
+    DEFINE_PROP_BOOL("wake-rx", RtwSD, radio.wake_rx, false),
     DEFINE_PROP_STRING("bt-peer", RtwSD, radio.bt_peer),
     DEFINE_PROP_STRING("group", RtwSD, radio.peers.group),
     DEFINE_NIC_PROPERTIES(RtwSD, radio.conf),

@@ -6,6 +6,7 @@ Attach hci1 with hciattach before running this script with python3.
 """
 
 import ctypes
+import os
 import select
 import socket
 import struct
@@ -152,6 +153,81 @@ def expect_event(s, event):
     return packet[3:]
 
 
+def classic_service(s, handle, name):
+    def send(cid, data):
+        s.send(struct.pack("<BHHHH", 2, handle, len(data) + 4,
+                           len(data), cid) + data)
+
+    def receive(cid):
+        while True:
+            packet = s.recv(1024)
+            if packet[0] == 2:
+                break
+        link, size, length, channel = struct.unpack_from("<HHHH", packet, 1)
+        assert link & 0xfff == handle and channel == cid
+        assert length == len(packet) - 9 and size == length + 4
+        return packet[9:]
+
+    channels = [1, {2: 3, 3: 17, 4: 17, 5: 25}[handle]]
+    if handle in (3, 4) and os.getenv("RTW_HID_TEST"):
+        channels.append(19)
+    if handle == 5:
+        channels.append(25)
+    for offset, psm in enumerate(channels):
+        local = 80 + offset
+        send(1, struct.pack("<BBHHH", 2, 1, 4, psm, local))
+        reply = receive(1)
+        assert reply[:4] == bytes.fromhex("03010800") and not any(reply[8:])
+        remote = int.from_bytes(reply[4:6], "little")
+        request = receive(1)
+        assert request[0] == 4
+        send(1, struct.pack("<BBHHHH", 5, request[1], 6, remote, 0, 0))
+        send(1, struct.pack("<BBHHH", 4, 2, 4, remote, 0))
+        assert receive(1) == struct.pack("<BBHHHH", 5, 2, 6, local, 0, 0)
+        if psm == 1:
+            query = "060001000f3503191002ffff35050a0000ffff00"
+            send(remote, bytes.fromhex(query))
+            record = receive(local)
+            assert record[0] == 7 and name in record, record.hex()
+        elif psm == 3:
+            send(remote, bytes.fromhex("033f011c"))
+            assert receive(local)[:3] == bytes.fromhex("037301")
+            send(remote, bytes.fromhex("0bef0752545700"))
+            assert receive(local)[3:-1] == b"RTW"
+        elif psm == 17:
+            send(remote, bytes([0x71]))
+            assert receive(local) == bytes(1)
+        elif psm == 19:
+            print("HID ready", handle, flush=True)
+            if handle == 3:
+                assert receive(local) == bytes.fromhex("a10000040000000000")
+                assert receive(local) == bytes.fromhex("a10000000000000000")
+            else:
+                assert receive(local) == bytes.fromhex("a1000a00")
+        elif offset == 1:
+            send(remote, bytes.fromhex("0001"))
+            assert receive(local) == bytes.fromhex("02010408")
+            send(remote, bytes.fromhex("100204"))
+            assert receive(local)[:6] == bytes.fromhex("120201000706")
+            send(remote, bytes.fromhex("2003040801000706000021150235"))
+            assert receive(local) == bytes.fromhex("2203")
+            send(remote, bytes.fromhex("300604"))
+            assert receive(local) == bytes.fromhex("3206")
+            signalling = remote
+            control = local
+        else:
+            send(signalling, bytes.fromhex("400704"))
+            assert receive(control) == bytes.fromhex("4207")
+            # A synthetic RTP header and sentinel bytes test accounting.
+            frame = bytes([0x80, 0x60]) + bytes(11) + b"test"
+            send(remote, frame)
+            send(signalling, bytes.fromhex("500904"))
+            assert receive(control) == bytes.fromhex("5209")
+            send(remote, frame)
+            send(signalling, bytes.fromhex("600804"))
+            assert receive(control) == bytes.fromhex("6208")
+
+
 def classic_peers(s):
     names = [b"RTW Serial", b"RTW Keyboard", b"RTW Mouse", b"RTW Headphones"]
     cmd(s, 0x0401, "338b9e0400")
@@ -169,6 +245,7 @@ def classic_peers(s):
         handle = link[1:3].hex()
         cmd(s, 0x041B, handle)
         assert expect_event(s, 11)[:3] == link[:3]
+        classic_service(s, int.from_bytes(link[1:3], "little"), name)
         cmd(s, 0x0406, handle + "13")
         assert expect_event(s, 5)[:3] == link[:3]
         cmd(s, 0x041B, handle, 2)
