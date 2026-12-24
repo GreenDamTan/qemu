@@ -34,6 +34,11 @@
 #include "qobject/qstring.h"
 
 #define RTW_MAX_AP 32
+/*
+ * main.c advertises VHT MPDUs up to 11454 bytes. Forward aggregates
+ * intact between peers so mac80211 can validate and split subframes.
+ */
+#define RTW_MAX_MPDU 11454
 #define RTW_DEFAULT_PASSWORD "password12345"
 typedef enum Security {
     OPEN_AP, WEP_AP, WPA_AP, WPA2_AP, WPA3_AP, MIXED_AP, SECURITY_COUNT
@@ -1114,7 +1119,7 @@ static bool peer_ccmp(Rtw88 *s, uint8_t *frame, size_t len)
 /* One private Linux abstract socket per member, no shared host interfaces. */
 static void peer_send(Rtw88 *s, const uint8_t *frame, size_t length)
 {
-    uint8_t pkt[2401];
+    uint8_t pkt[1 + RTW_MAX_MPDU];
     if (s->peers.peer_fd < 0 || length < 24 || length > sizeof(pkt) - 1 ||
         !s->channel) {
         return;
@@ -1133,7 +1138,7 @@ static void peer_send(Rtw88 *s, const uint8_t *frame, size_t length)
 static void peer_read(void *opaque)
 {
     Rtw88 *s = opaque;
-    uint8_t pkt[2405] = { 0 };
+    uint8_t pkt[1 + RTW_MAX_MPDU + 4] = { 0 };
     ssize_t len = group_read(&s->peers, pkt, sizeof(pkt) - 4);
     if (len < 25 || !valid_channel(pkt[0]) ||
         (single_band(s) && pkt[0] > 14) || s->regs[0x100] == 0xea) {
@@ -1792,7 +1797,7 @@ static void old_tx(Rtw88 *s, unsigned bits)
         dma_addr_t base = rtw_dma32(r + bases[q]);
         dma_addr_t cursor = s->txptr[q] ? s->txptr[q] : base;
         for (int i = 0; cursor && i < 256; i++) {
-            uint8_t bd[64], frame[2400];
+            uint8_t bd[64], frame[RTW_MAX_MPDU];
             unsigned len;
 
             if (pci_dma_read(pci, cursor, bd, sizeof(bd)) != MEMTX_OK ||
@@ -1831,7 +1836,7 @@ static void rtw_tx(Rtw88 *s, unsigned q)
     unsigned end = lduw_le_p(idx);
     unsigned pos = lduw_le_p(idx + 2);
     dma_addr_t base = rtw_dma32(r + regs[q]);
-    uint8_t bd[16], desc[32], frame[2400];
+    uint8_t bd[16], desc[32], frame[RTW_MAX_MPDU];
 
     if (!base || pos >= count || end >= count) {
         return;
