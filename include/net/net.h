@@ -89,6 +89,8 @@ typedef struct NetClientInfo {
     NetReceive *receive;
     NetReceiveIOV *receive_iov;
     NetCanReceive *can_receive;
+    /* Only devices with an armed wake filter may receive during S3. */
+    NetCanReceive *can_wake;
     NetStart *start;
     NetLoad *load;
     NetStop *stop;

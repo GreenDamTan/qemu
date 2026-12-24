@@ -22,6 +22,11 @@ struct ICH9LPCState {
     /* ICH9 LPC PCI to ISA bridge */
     PCIDevice d;
 
+    /* Transient snapshot between S3 reset enter and exit. */
+    bool keep_s3_pmbase;
+    uint32_t s3_pmbase;
+    uint8_t s3_acpi_ctrl;
+
     /* (pci device, intx) -> pirq
      * In real chipset case, the unused slots are never used
      * as ICH9 supports only D25-D31 irq routing.
