@@ -744,7 +744,7 @@ static void adl_autoclear_refused(QTestState *qts, const char *profile,
     QDict *rsp = qtest_qmp(qts, "{'execute': 'device_add', 'arguments': "
                            "{'driver': 'usb4-host', 'profile': %s, "
                            "'host-model': %s, 'ports': %u, "
-                           "'intel-autoclear': true}}", profile, model, ports);
+                           "'intel-autoclear': 'on'}}", profile, model, ports);
     QDict *err = qdict_get_qdict(rsp, "error");
 
     g_assert_nonnull(err);
@@ -757,7 +757,8 @@ static void test_adl_autoclear(void)
     QTestState *qts;
 
     adl_autoclear_case(",host-model=intel-adl,intel-autoclear=on", true);
-    adl_autoclear_case(",host-model=intel-adl", false);
+    adl_autoclear_case(",host-model=intel-adl", true);
+    adl_autoclear_case(",host-model=intel-adl,intel-autoclear=off", false);
 
     /*
      * Only on usb4-generic with intel-adl. The TB3 profiles always apply
