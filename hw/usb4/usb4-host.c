@@ -345,6 +345,10 @@ struct USB4Host {
     uint32_t num_ports;
     uint32_t preset[2];
     uint32_t display_port;
+    char *display_mode;
+    uint32_t display_width;
+    uint32_t display_height;
+    uint32_t display_rate;
     QemuConsole *display;
     bool display_active;
     char *tunnel_port_id;       /* tunnel target for USB4 port 1 */
@@ -1979,6 +1983,37 @@ static bool usb4_host_xhci_check(USB4Host *s, bool final, Error **errp)
     return true;
 }
 
+/* 60 Hz timings, 24 bits per pixel. Keep the original 1080p default. */
+static bool usb4_display_mode_init(USB4Host *s, Error **errp)
+{
+    static const struct {
+        const char *name;
+        unsigned width, height, clock_khz;
+    } modes[] = {
+        { "1920x1080", 1920, 1080, 148500 },
+        { "1280x720",  1280,  720,  74250 },
+        { "1024x768",  1024,  768,  65000 },
+        { "1280x1024", 1280, 1024, 108000 },
+        { "1600x900",  1600,  900, 108000 },
+        { "1080x1920", 1080, 1920, 148500 },
+    };
+
+    if (s->display_mode && !s->display_port) {
+        error_setg(errp, "display-mode requires display-port");
+        return false;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(modes); i++) {
+        if (!s->display_mode || !strcmp(s->display_mode, modes[i].name)) {
+            s->display_width = modes[i].width;
+            s->display_height = modes[i].height;
+            s->display_rate = modes[i].clock_khz * 24 / 1000;
+            return true;
+        }
+    }
+    error_setg(errp, "Unsupported USB4 display-mode '%s'", s->display_mode);
+    return false;
+}
+
 /* Linux enables DP OUT via ADP_DP_CS_0. With ICM the firmware owns the
  * tunnel, so the guest never programs the adapters directly. */
 static void usb4_display_changed(USB4Host *s)
@@ -1997,15 +2032,14 @@ static void usb4_display_changed(USB4Host *s)
         return;
     }
     if (active) {
-        info.width = 1920;
-        info.height = 1080;
-        info.width_mm = 509;
-        info.height_mm = 286;
+        info.width = s->display_width;
+        info.height = s->display_height;
+        info.width_mm = (info.width * 509 + 960) / 1920;
+        info.height_mm = (info.height * 286 + 540) / 1080;
         info.refresh_rate = 60000;
     }
     dpy_set_ui_info(s->display, &info, false);
-    /* 1080p60 at a 148.5 MHz pixel clock, 24 bits per pixel. */
-    p->display_mbps = active ? 3564 : 0;
+    p->display_mbps = active ? s->display_rate : 0;
     s->display_active = active;
 }
 
@@ -2994,6 +3028,9 @@ static void usb4_host_realize(PCIDevice *pd, Error **errp)
         error_setg(errp, "display-port requires an existing cold-plug port");
         return;
     }
+    if (!usb4_display_mode_init(s, errp)) {
+        return;
+    }
     s->fabric = usb4_fabric_new(s, &cfg);
     if (s->display_port && (!s->fabric ||
                             s->display_port > s->fabric->hr->nports)) {
@@ -3279,6 +3316,7 @@ static const Property usb4_host_properties[] = {
     DEFINE_PROP_BOOL("intx", USB4Host, intx_on, true),
     DEFINE_PROP_UINT32("ports", USB4Host, num_ports, 2),
     DEFINE_PROP_UINT32("port1-mode", USB4Host, preset[0], 0),
+    DEFINE_PROP_STRING("display-mode", USB4Host, display_mode),
     DEFINE_PROP_UINT32("display-port", USB4Host, display_port, 0),
     DEFINE_PROP_UINT32("port2-mode", USB4Host, preset[1], 0),
     DEFINE_PROP_STRING("tunnel-port", USB4Host, tunnel_port_id),
