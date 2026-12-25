@@ -91,6 +91,10 @@ static void test_bad_config(void)
     QTestState *qts = qtest_init("-nodefaults -machine pc "
                                  "-device usb4-host,id=u4,addr=04.0");
 
+    expect_error(qtest_qmp(qts, "{'execute': 'device_add', 'arguments': "
+                           "{'driver': 'usb4-host', 'addr': '05.0', "
+                           "'host-model': 'intel-adl', 'host-domain': 2}}"),
+                 "host-domain 0..1");
     /* amd: host-domain 0-3, usb4-generic only */
     expect_error(qtest_qmp(qts, "{'execute': 'device_add', 'arguments': "
                            "{'driver': 'usb4-host', 'addr': '05.0', "
@@ -501,8 +505,8 @@ static void test_amd_identity(void)
 
     ring0_start(&r, qts);
     g_assert_cmphex(rd1(&r, 0, CS_ROUTER, 0, 0), ==, 0x020b0438);
-    /* PCI side stays the emulator's identity */
-    g_assert_cmphex(cfg_readl(qts, 0, NHI_DEVFN, 0), ==, 0x00f41b36);
+    /* Pink Sardine NHI #2 */
+    g_assert_cmphex(cfg_readl(qts, 0, NHI_DEVFN, 0), ==, 0x16691022);
     /* DROM Read, 16 dwords at 0: vendor ID in the UID's top bits */
     memset(v, 0, sizeof(v));
     v[16] = 0x00080000;
