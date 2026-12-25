@@ -330,6 +330,7 @@ typedef struct USB4HPEvent {
  */
 typedef struct USB4TunnelTrack {
     bool boot_path;
+    bool resume_path;
     bool handing_over;
     USB4TunnelState state;
     USB4TunnelState prev;     /* during usb4_fabric_reevaluate() */
@@ -471,6 +472,7 @@ struct USB4Fabric {
     } held[16];
     bool preos_window;                       /* firmware CM still in charge */
     USB4Timer *handoff_timer;
+    USB4Timer *dp_resume_timer;
 };
 
 /*
