@@ -162,6 +162,20 @@ static void virtio_vga_base_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
     vpci_dev->common.offset = offset;
 
     /* init virtio bits */
+    /* Root-bus VGA has no PCIe port to provide the optional PM capability.
+     * Linux virtio_gpu has no restore callback to recreate its queues. */
+    if ((vpci_dev->flags & VIRTIO_PCI_FLAG_PM_NO_SOFT_RESET) &&
+        !(vpci_dev->pci_dev.cap_present & QEMU_PCI_CAP_PM)) {
+        PCIDevice *pci = &vpci_dev->pci_dev;
+        int pos = pci_pm_init(pci, 0, errp);
+
+        if (pos < 0) {
+            return;
+        }
+        pci_set_word(pci->config + pos + PCI_PM_PMC, 3);
+        pci_set_word(pci->config + pos + PCI_PM_CTRL, PCI_PM_CTRL_NO_SOFT_RESET);
+        pci_set_word(pci->wmask + pos + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK);
+    }
     virtio_pci_force_virtio_1(vpci_dev);
     if (!qdev_realize(DEVICE(g), BUS(&vpci_dev->bus), errp)) {
         return;
@@ -186,7 +200,9 @@ static void virtio_vga_base_reset_hold(Object *obj, ResetType type)
     VirtIOVGABase *vvga = VIRTIO_VGA_BASE(obj);
 
     /* reset virtio-gpu */
-    if (klass->parent_phases.hold) {
+    if (klass->parent_phases.hold &&
+        !(type == RESET_TYPE_WAKEUP &&
+          (VIRTIO_PCI(obj)->flags & VIRTIO_PCI_FLAG_PM_NO_SOFT_RESET))) {
         klass->parent_phases.hold(obj, type);
     }
 
