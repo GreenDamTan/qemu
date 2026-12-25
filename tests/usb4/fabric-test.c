@@ -143,6 +143,11 @@ uint16_t usb4_device_pcie_down_rid(USB4Device *d, unsigned dport)
     return 0x0300 | dport;
 }
 
+bool usb4_device_dock(USB4Device *d)
+{
+    return true;
+}
+
 unsigned usb4_device_downstream_ports(USB4Device *d)
 {
     return d->ndfp;

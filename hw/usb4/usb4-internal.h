@@ -242,6 +242,7 @@ typedef struct USB4FabricConfig {
     uint16_t router_vendor_id;  /* ROUTER_CS_0 vendor/product */
     uint16_t router_device_id;
     uint8_t num_usb4_ports;     /* downstream USB4 ports on the host */
+    uint8_t display_port;
     USB4Tb3Host tb3_host;       /* tb3 dialect: host router layout */
     QemuUUID uuid;              /* host router UUID / unique id */
     USB4HostModel host_model;   /* usb4 dialect host router preset */
