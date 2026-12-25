@@ -234,6 +234,9 @@ static void port_link_changed(USB4Port *dfp, bool was_up, bool up)
     USB4Router *r = dfp->router;
 
     if (was_up && !up) {
+        if (dfp->peer) {
+            usb4_peer_clear(dfp->peer);
+        }
         /*
          * Disconnect: Lock set (Table 8-9); the device router behind the
          * port enters Uninitialized Unplugged and restores all of its
