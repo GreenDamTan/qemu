@@ -12,6 +12,16 @@
 #include "qemu/osdep.h"
 #include "hw/usb4/usb4-fabric-int.h"
 
+/* The standalone router harness has no XDomain transport. */
+void usb4_peer_bond(struct USB4Peer *s) {}
+void usb4_peer_clear(struct USB4Peer *s) {}
+void usb4_peer_send(struct USB4Peer *s, unsigned hop, uint8_t pdf,
+                    const uint8_t *data, size_t len) {}
+void usb4_host_peer_rx(USB4Host *h, unsigned ring, uint8_t pdf,
+                       const uint8_t *data, size_t len) {}
+void usb4_peer_control(USB4Router *hr, uint64_t route, uint8_t pdf,
+                       const uint8_t *frame, size_t len) {}
+
 int usb4_test_trace;
 static int failures, checks;
 

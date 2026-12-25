@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/timer.h"
+#include "qemu/units.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "hw/core/qdev-properties.h"
@@ -28,7 +30,39 @@ struct USB4Peer {
     unsigned used;
     GByteArray *tx;
     guint watch;
+    QEMUTimer *timer;
+    GQueue pending[2];
+    size_t queued;
 };
+
+typedef struct PeerFrame {
+    int64_t ready;
+    unsigned hop;
+    uint8_t pdf;
+    bool incoming;
+    size_t len;
+    uint8_t data[];
+} PeerFrame;
+
+static void peer_queue(USB4Peer *s, bool incoming, unsigned hop, uint8_t pdf,
+                       const uint8_t *data, size_t len)
+{
+    PeerFrame *pkt;
+
+    if (s->queued + len > 4 * MiB) {
+        return;
+    }
+    pkt = g_malloc(sizeof(*pkt) + len);
+    pkt->ready = usb4_link_reserve(s->dfp, incoming, len);
+    pkt->incoming = incoming;
+    pkt->hop = hop;
+    pkt->pdf = pdf;
+    pkt->len = len;
+    memcpy(pkt->data, data, len);
+    s->queued += len;
+    g_queue_push_tail(&s->pending[incoming], pkt);
+    timer_mod_anticipate_ns(s->timer, pkt->ready);
+}
 
 #include "usb4-peer-net.c.inc"
 
@@ -76,8 +110,8 @@ static gboolean peer_flush(void *unused, GIOCondition condition, void *opaque)
 }
 
 /* Header: SOF/EOF, link HopID (zero for control), big-endian length. */
-void usb4_peer_send(USB4Peer *s, unsigned hop, uint8_t pdf,
-                    const uint8_t *frame, size_t len)
+static void peer_send_now(USB4Peer *s, unsigned hop, uint8_t pdf,
+                          const uint8_t *frame, size_t len)
 {
     uint8_t buf[4];
 
@@ -88,7 +122,7 @@ void usb4_peer_send(USB4Peer *s, unsigned hop, uint8_t pdf,
     if (s->nic) {
         if (!hop) {
             tbnet_control(s, pdf, frame, len);
-        } else if (hop == 1) {
+        } else if (hop == 1 && usb4_lane_up(s->dfp->lane[1])) {
             s->dfp->bonded = true;
             usb4_fabric_port_changed(s->dfp);
         } else if (hop == s->guest_hop && pdf == 0x12) {
@@ -102,6 +136,54 @@ void usb4_peer_send(USB4Peer *s, unsigned hop, uint8_t pdf,
     if (!s->watch) {
         peer_flush(NULL, G_IO_OUT, s);
     }
+}
+
+void usb4_peer_send(USB4Peer *s, unsigned hop, uint8_t pdf,
+                    const uint8_t *frame, size_t len)
+{
+    if (hop >= 8 && len && len <= USB4_PEER_MAX_DATA) {
+        peer_queue(s, false, hop, pdf, frame, len);
+    } else {
+        peer_send_now(s, hop, pdf, frame, len);
+    }
+}
+
+static void peer_release(void *opaque)
+{
+    USB4Peer *s = opaque;
+    PeerFrame *pkt;
+
+    for (;;) {
+        PeerFrame *tx = g_queue_peek_head(&s->pending[0]);
+        PeerFrame *rx = g_queue_peek_head(&s->pending[1]);
+
+        pkt = !tx || (rx && rx->ready < tx->ready) ? rx : tx;
+        if (!pkt) {
+            break;
+        }
+        if (pkt->ready > usb4_clock_ns()) {
+            timer_mod(s->timer, pkt->ready);
+            break;
+        }
+        g_queue_pop_head(&s->pending[pkt->incoming]);
+        s->queued -= pkt->len;
+        if (usb4_port_link_up(s->dfp)) {
+            if (pkt->incoming) {
+                usb4_fabric_peer_rx(s->dfp, pkt->hop, pkt->pdf, pkt->data, pkt->len);
+            } else {
+                peer_send_now(s, pkt->hop, pkt->pdf, pkt->data, pkt->len);
+            }
+        }
+        g_free(pkt);
+    }
+}
+
+void usb4_peer_clear(USB4Peer *s)
+{
+    timer_del(s->timer);
+    g_queue_clear_full(&s->pending[0], g_free);
+    g_queue_clear_full(&s->pending[1], g_free);
+    s->queued = s->next = s->offset = 0;
 }
 
 /* Hop 1 is reserved for cable state, outside the DMA HopID range. */
@@ -167,7 +249,7 @@ static void peer_read(void *opaque, const uint8_t *buf, int size)
             usb4_fabric_port_changed(p);
         }
     } else if (s->rx[1]) {
-        usb4_fabric_peer_rx(p, s->rx[1], pdf, frame, len);
+        peer_queue(s, true, s->rx[1], pdf, frame, len);
     } else if (usb4_ctl_frame_crc_ok(frame, len)) {
         usb4_put_be32(frame, USB4_ROUTE_CM_BIT >> 32);
         usb4_put_be32(frame + 4, p->lane[0]->num);
@@ -235,6 +317,7 @@ static void peer_realize(DeviceState *dev, Error **errp)
         return;
     }
     s->dfp = p;
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, peer_release, s);
     s->tx = g_byte_array_new();
     p->peer = s;
     if (s->conf.peers.ncs[0]) {
@@ -271,6 +354,8 @@ static void peer_unrealize(DeviceState *dev)
         qemu_chr_fe_disconnect(&s->chr);
     }
     peer_event(s, CHR_EVENT_CLOSED);
+    usb4_peer_clear(s);
+    timer_free(s->timer);
     g_byte_array_unref(s->tx);
     s->dfp->peer = NULL;
     s->dfp = NULL;
