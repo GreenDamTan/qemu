@@ -264,9 +264,13 @@ static void adapter_reset(USB4Router *r, USB4Adapter *a)
             /* Lock set on reset and after disconnect, Spec 6.7, 8-9 */
             cs[4] |= 1u << 31;
         }
-        /* LANE_ADP_CS_0: Gen 2 + Gen 3 (bits 19,18), x1 + x2, no CLx */
+        /* Gen 2 + Gen 3, x1 + x2. Model CLx negotiation on USB4 links. */
         cs[USB4_ADP_CAP_LANE] = USB4_ADP_CAP_TMU | (USB4_CAP_LANE << 8) |
                                 0x000c0000 | 0x00300000;
+        if (r->dialect != USB4_DIALECT_TB3 && !r->adl && !r->asm2464 &&
+            !r->asm4242) {
+            cs[USB4_ADP_CAP_LANE] |= 7u << 26; /* CL0s, CL1, CL2 */
+        }
         /*
          * LANE_ADP_CS_1: Target Link Speed Gen 3, Target Link Width
          * two single lanes (01b), PM Secondary 1b (Table 8-12).
@@ -849,27 +853,21 @@ unsigned usb4_router_cs_size(USB4Router *r, unsigned cs, unsigned adp)
 /* Reads                                                                */
 /* ------------------------------------------------------------------ */
 
-static uint64_t tmu_now(USB4Router *r)
-{
-    /* LocalTime: ns with 16 fractional bits (Spec 7.x, Table 8-4) */
-    return (uint64_t)usb4_clock_ns() << 16;
-}
-
 static uint32_t rtr_read_dw(USB4Router *r, unsigned off)
 {
     unsigned t = USB4_RTR_CAP_TMU;
 
     if (off == t + 1) {
         /* Register Locking Mechanism, Spec 8.2.1.2.1 */
-        r->tmu_locked_time = tmu_now(r);
-        return (uint32_t)r->tmu_locked_time;
+        /* Latch whole ns. Only the wire format has 16 fractional bits. */
+        r->tmu_locked_time = usb4_clock_ns();
+        return (uint32_t)r->tmu_locked_time << 16;
     }
     if (off == t + 2) {
-        return r->tmu_locked_time >> 32;
+        return r->tmu_locked_time >> 16;
     }
     if (off == t + 3) {
-        /* LocalTime[79:64]: ns << 16 never reaches 2^64 in practice */
-        return r->cs[off] & 0xffff0000;
+        return (r->cs[off] & 0xffff0000) | (r->tmu_locked_time >> 48);
     }
     return r->cs[off];
 }
@@ -892,6 +890,8 @@ static void port_cs18(USB4Adapter *a, uint32_t *v)
         /* captured static bits (CLx Protocol Support, cable version) */
         *v = a->cs[USB4_ADP_CAP_PORT + 18] &
              ~((1u << 8) | (1u << 12) | (1u << 13) | (1u << 20));
+    } else if (present && (a->cs[USB4_ADP_CAP_LANE] & (7u << 26))) {
+        *v |= 1u << 10; /* PORT_CS_18.CPS */
     }
     if (up) {
         *v |= 1u << 8;

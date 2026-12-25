@@ -662,6 +662,21 @@ static void test_host_router(void)
     CHECK(v[7] >> 16 == 0x1234, "UUID vendor %08x", v[7]);
     walk_caps(HOST, USB4_CS_ROUTER, 0, v[1] & 0xff, rtr_caps, 1);
 
+    /* Read across the 48-bit ns rollover, including the register latch. */
+    {
+        int64_t saved = now_ms;
+        unsigned t = v[1] & 0xff;
+        now_ms = (INT64_C(1) << 48) / 1000000;
+        rd1(HOST, USB4_CS_ROUTER, 0, t + 1);
+        now_ms++;
+        CHECK(!(rd1(HOST, USB4_CS_ROUTER, 0, t + 3) & 0xffff),
+              "TMU high bits remain latched");
+        rd1(HOST, USB4_CS_ROUTER, 0, t + 1);
+        CHECK((rd1(HOST, USB4_CS_ROUTER, 0, t + 3) & 0xffff) == 1,
+              "TMU high bits advance after 78 hours");
+        now_ms = saved;
+    }
+
     enumerate_router(HOST, 0);
 
     /* Adapter enumeration (Guide 3.2.2) */
