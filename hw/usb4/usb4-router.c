@@ -450,6 +450,8 @@ void usb4_router_free(USB4Router *r)
     }
     for (unsigned i = 0; i < r->nports; i++) {
         usb4_timer_free(r->ports[i].sb_timer);
+        g_free(r->ports[i].rt_active);
+        g_free(r->ports[i].rt_staged);
     }
     for (unsigned i = 0; i < USB4_MAX_ADAPTERS; i++) {
         g_free(r->adp[i].path);
