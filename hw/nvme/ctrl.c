@@ -759,6 +759,7 @@ static void nvme_cq_update_pending(NvmeCtrl *n, NvmeCQueue *cq,
 
 static void nvme_req_clear(NvmeRequest *req)
 {
+    req->link_ready_ns = 0;
     req->ns = NULL;
     req->opaque = NULL;
     req->aiocb = NULL;
@@ -1562,6 +1563,13 @@ static void nvme_update_cq_head(NvmeCQueue *cq)
     trace_pci_nvme_update_cq_head(cq->cqid, cq->head);
 }
 
+static void nvme_link_ready(void *opaque)
+{
+    NvmeCQueue *cq = opaque;
+
+    qemu_bh_schedule(cq->bh);
+}
+
 static void nvme_post_cqes(void *opaque)
 {
     NvmeCQueue *cq = opaque;
@@ -1580,6 +1588,15 @@ static void nvme_post_cqes(void *opaque)
         }
 
         if (nvme_cq_full(cq)) {
+            break;
+        }
+        if (req->link_ready_ns &&
+            req->link_ready_ns > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
+            if (!cq->link_timer) {
+                cq->link_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                               nvme_link_ready, cq);
+            }
+            timer_mod(cq->link_timer, req->link_ready_ns);
             break;
         }
 
@@ -1712,6 +1729,18 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
 
     nvme_sg_unmap(&req->sg);
 
+    if (cq->cqid && req->ns && !req->status &&
+        (req->cmd.opcode == NVME_CMD_READ || req->cmd.opcode == NVME_CMD_WRITE)) {
+        PCIDevice *dev = PCI_DEVICE(cq->ctrl);
+
+        if (dev->reserve_link) {
+            NvmeRwCmd *rw = (NvmeRwCmd *)&req->cmd;
+            uint32_t nlb = le16_to_cpu(rw->nlb) + 1;
+
+            req->link_ready_ns = dev->reserve_link(dev->link_opaque,
+                req->cmd.opcode == NVME_CMD_READ, nvme_l2b(req->ns, nlb));
+        }
+    }
     QTAILQ_REMOVE(&req->sq->out_req_list, req, entry);
     QTAILQ_INSERT_TAIL(&cq->req_list, req, entry);
 
@@ -5795,6 +5824,10 @@ static void nvme_free_cq(NvmeCQueue *cq, NvmeCtrl *n)
 
     n->cq[cq->cqid] = NULL;
     qemu_bh_delete(cq->bh);
+    if (cq->link_timer) {
+        timer_free(cq->link_timer);
+        cq->link_timer = NULL;
+    }
     if (cq->ioeventfd_enabled) {
         memory_region_del_eventfd(&n->iomem,
                                   0x1000 + offset, 4, false, 0, &cq->notifier);
