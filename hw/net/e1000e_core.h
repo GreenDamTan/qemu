@@ -106,6 +106,8 @@ struct E1000Core {
     uint8_t permanent_mac[ETH_ALEN];
 
     NICState *owner_nic;
+    QEMUTimer *link_timer;
+    int64_t link_ready_ns[2];
     PCIDevice *owner;
     void (*owner_start_recv)(PCIDevice *d);
 

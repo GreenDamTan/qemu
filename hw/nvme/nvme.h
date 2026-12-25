@@ -441,6 +441,7 @@ typedef enum NvmeTxDirection {
 } NvmeTxDirection;
 
 typedef struct NvmeRequest {
+    int64_t link_ready_ns;
     struct NvmeSQueue       *sq;
     struct NvmeNamespace    *ns;
     BlockAIOCB              *aiocb;
@@ -536,6 +537,7 @@ typedef struct NvmeSQueue {
 } NvmeSQueue;
 
 typedef struct NvmeCQueue {
+    QEMUTimer *link_timer;
     struct NvmeCtrl *ctrl;
     uint8_t     phase;
     uint16_t    cqid;
