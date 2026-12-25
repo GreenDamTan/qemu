@@ -544,6 +544,33 @@ static bool ts_quiesce(USB4TunnelSlot *ts)
     return true;
 }
 
+/* A router can be detached before its PCI function finishes draining.
+ * Resolve the live route for each transfer, never cache router pointers. */
+static int64_t ts_reserve_link(void *opaque, bool upstream, uint64_t bytes)
+{
+    USB4TunnelSlot *ts = opaque;
+    USB4Device *d = ts->ep_dev_path ?
+        (USB4Device *)object_resolve_path_type(ts->ep_dev_path,
+                                               TYPE_USB4_DEVICE, NULL) : NULL;
+    USB4Router *r = d ? usb4_device_get_router(d) : NULL;
+    int64_t ready = usb4_clock_ns();
+
+    /* Firmware handoff may renew the router life while retaining the
+     * same cold-plugged PCI endpoint. Use its current physical route. */
+    if (!r || !usb4_fabric_router_connected(r)) {
+        return ready;
+    }
+    /* Links serialize in parallel. The slowest queue sets completion. */
+    while (!r->is_host && r->up_port && r->up_port->partner) {
+        USB4Port *p = r->up_port->partner;
+        int64_t end = usb4_link_reserve(p, upstream, bytes);
+
+        ready = MAX(ready, end);
+        r = p->router;
+    }
+    return ready;
+}
+
 /*
  * Create one device of @type with id "<bridge-id>-<suffix>" (anonymous if
  * the bridge has none), at @devfn unless it is negative. @hot: the device
@@ -577,15 +604,8 @@ static DeviceState *ts_new_dev(USB4TunnelSlot *ts, const char *type,
     if (ts->up_dev_path && (!strcmp(type, "nvme") ||
                             !strcmp(type, "qemu-xhci") ||
                             !strcmp(type, "e1000e"))) {
-        USB4Device *d = (USB4Device *)object_resolve_path(ts->up_dev_path, NULL);
-        USB4Host *host = d ? usb4_device_host(d) : NULL;
-        USB4Fabric *f = host ? usb4_host_get_fabric(host) : NULL;
-        unsigned port = d ? usb4_device_root_port(d) : 0;
-
-        if (f && port && port <= f->hr->nports) {
-            PCI_DEVICE(dev)->link_opaque = &f->hr->ports[port - 1];
-            PCI_DEVICE(dev)->reserve_link = usb4_link_reserve;
-        }
+        PCI_DEVICE(dev)->link_opaque = ts;
+        PCI_DEVICE(dev)->reserve_link = ts_reserve_link;
     }
     return dev;
 
