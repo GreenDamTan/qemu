@@ -1465,6 +1465,21 @@ static void test_link_control(void)
     qtest_quit(qts);
 }
 
+static void test_display_mode(void)
+{
+    QTestState *qts = qtest_init("-nodefaults -machine q35 "
+                                 "-device virtio-vga,id=vga,max_outputs=2 "
+                                 "-device usb4-host,id=u4,display-port=1,"
+                                 "display-mode=1280x720");
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': {"
+                           "'path': '/machine/peripheral/u4',"
+                           "'property': 'display-mode' } }");
+
+    g_assert_cmpstr(qdict_get_str(rsp, "return"), ==, "1280x720");
+    qobject_unref(rsp);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1488,6 +1503,7 @@ int main(int argc, char **argv)
     qtest_add_func("/usb4-host/intx", test_intx);
     qtest_add_func("/usb4-host/msi", test_msi);
     qtest_add_func("/usb4-host/msix", test_msix);
+    qtest_add_func("/usb4-host/display-mode", test_display_mode);
     qtest_add_func("/usb4-host/polling", test_polling);
     qtest_add_func("/usb4-host/itr", test_itr);
     qtest_add_func("/usb4-host/adl-autoclear", test_adl_autoclear);
