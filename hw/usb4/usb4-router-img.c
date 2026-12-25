@@ -114,6 +114,10 @@ bool usb4_router_img_map(USB4Adapter *a, unsigned off, unsigned *ioff)
         return true;
     }
     if (in_cap(&d->proto_cap, off, &rel)) {
+        if (a->kind == USB4_ADP_DP_IN && rel < 9) {
+            *ioff = 0x10 + rel;
+            return true;
+        }
         if ((a->kind == USB4_ADP_PCIE_DOWN || a->kind == USB4_ADP_PCIE_UP) &&
             rel < USB4_ADP_CAP_PCIE_LEN) {
             *ioff = USB4_ADP_CAP_PCIE + rel;
