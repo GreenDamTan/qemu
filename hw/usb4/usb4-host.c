@@ -188,10 +188,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(USB4Host, USB4_HOST)
  * AMD's USB4 router vendor ID 0x0438 and the four router device IDs
  * 0x0208-0x020b that Linux lists for the Yellow Carp and Pink Sardine
  * host routers (drivers/thunderbolt/quirks.c, CL states disabled);
- * host-domain 0-3 picks one. Which ID belongs to which platform and NHI
- * is not public. Only Router CS and the DROM carry it: the host
- * interface keeps the emulator PCI identity, because no capture shows
- * what else an AMD NHI's PCI identity (1022:162e etc.) would bring.
+ * PCI NHI IDs follow pci.ids. Pairing the four router IDs with these
+ * NHIs in domain order is a model convention, not a hardware capture.
  */
 #define AMD_ROUTER_VENDOR           0x0438
 #define AMD_ROUTER_DEVICE           0x0208
@@ -382,6 +380,7 @@ struct USB4Host {
     uint32_t approve_resp_ms;
     OnOffAuto itr_fixed_prop;   /* itr-fixed: ITR Interval reads 0x1f4 */
     bool itr_fixed;
+    OnOffAuto intel_autoclear_prop;
     bool intel_autoclear;       /* intel-adl: Intel MSI-X auto-clear */
     bool force_power;           /* R28, runtime (qom-set) */
 
@@ -563,10 +562,8 @@ static bool usb4_host_isr_read_clears(USB4Host *s)
 /*
  * Intel MSI-X auto-clear (ICM-PROTOCOL.md 2.5, R7): while DMA misc bit 2
  * is set, sending a cause's MSI-X message clears its status bit. Always
- * on the TB3 profile; on intel-adl only with intel-autoclear=on, since
- * the emulator PCI identity makes clients take the Spec path (Disable
- * ISR Auto-Clear and the ISC register) and bit 2 is vendor defined in
- * Spec Table 12-14 (CAPTURE-VS-LINUX.md ADL-8).
+ * on the TB3 profile. Linux nhi_check_quirks() also selects this
+ * behavior for Intel Alder Lake based on the PCI vendor ID.
  */
 static bool usb4_host_intel_autoclear(USB4Host *s)
 {
@@ -2628,6 +2625,10 @@ static void usb4_host_realize(PCIDevice *pd, Error **errp)
     } else if (!strcmp(s->host_model_str, "intel-adl") &&
                s->profile == USB4_PROFILE_USB4_GENERIC) {
         s->host_model = USB4_HOST_MODEL_INTEL_ADL;
+        if (s->host_domain > 1) {
+            error_setg(errp, "usb4-host: host-model=intel-adl needs host-domain 0..1");
+            return;
+        }
         /*
          * Captured: 12 rings (HOST_CAPS 0x0000000c in the NHI BAR0
          * dump), matching Max HopID 11 of the host interface adapter.
@@ -2670,6 +2671,9 @@ static void usb4_host_realize(PCIDevice *pd, Error **errp)
      * on the TB3 profiles, where R7 auto-clear is always on and the
      * property would otherwise be silently ignored.
      */
+    s->intel_autoclear = s->intel_autoclear_prop == ON_OFF_AUTO_ON ||
+                         (s->intel_autoclear_prop == ON_OFF_AUTO_AUTO &&
+                          s->host_model == USB4_HOST_MODEL_INTEL_ADL);
     if (s->intel_autoclear && (s->profile != USB4_PROFILE_USB4_GENERIC ||
                                s->host_model != USB4_HOST_MODEL_INTEL_ADL)) {
         error_setg(errp, "usb4-host: intel-autoclear needs "
@@ -2774,6 +2778,21 @@ static void usb4_host_realize(PCIDevice *pd, Error **errp)
         pci_set_word(pd->config + PCI_SUBSYSTEM_VENDOR_ID,
                      TB3_AR_SUBSYS_VENDOR);
         pci_set_word(pd->config + PCI_SUBSYSTEM_ID, TB3_AR_SUBSYS_DEVICE);
+    } else if (s->host_model == USB4_HOST_MODEL_INTEL_ADL ||
+               s->host_model == USB4_HOST_MODEL_AMD) {
+        /* Linux nhi.h and pci.ids. NHI PCI IDs differ from router IDs. */
+        static const uint16_t adl[] = { 0x463e, 0x466d };
+        static const uint16_t amd[] = { 0x162e, 0x162f, 0x1668, 0x1669 };
+        bool intel = s->host_model == USB4_HOST_MODEL_INTEL_ADL;
+        uint16_t vendor = intel ? PCI_VENDOR_ID_INTEL : PCI_VENDOR_ID_AMD;
+        uint16_t device = (intel ? adl : amd)[s->host_domain];
+
+        pci_config_set_vendor_id(pd->config, vendor);
+        pci_config_set_device_id(pd->config, device);
+        pci_config_set_class(pd->config, PCI_CLASS_SERIAL_USB4);
+        pci_config_set_prog_interface(pd->config, PCI_PROGIF_USB4);
+        pci_set_word(pd->config + PCI_SUBSYSTEM_VENDOR_ID, vendor);
+        pci_set_word(pd->config + PCI_SUBSYSTEM_ID, device);
     } else if (s->host_model == USB4_HOST_MODEL_ASM4242) {
         pci_config_set_vendor_id(pd->config, ASM_VENDOR);
         pci_config_set_device_id(pd->config, ASM_NHI_DEVICE);
@@ -2880,7 +2899,10 @@ static void usb4_host_realize(PCIDevice *pd, Error **errp)
             pcie_dev_ser_num_init(pd, USB4_DSN_OFFSET, usb4_host_dsn(s));
         }
     } else if (express) {
-        ret = pcie_endpoint_cap_init(pd, 0xb0);
+        /* Alder Lake also uses icl_nhi_ops, reserve 0xc8..0xff. */
+        int pos = s->host_model == USB4_HOST_MODEL_INTEL_ADL ?
+                  ICL_PCIE_CAP : 0xb0;
+        ret = pcie_endpoint_cap_init(pd, pos);
         if (ret < 0) {
             error_setg(errp, "usb4-host: PCIe capability init failed");
             return;
@@ -2903,7 +2925,7 @@ static void usb4_host_realize(PCIDevice *pd, Error **errp)
         pci_set_long(pd->config + USB4_DVSEC_OFFSET + 12, 0);
     }
 
-    if (usb4_host_icl(s)) {
+    if (usb4_host_icl(s) || s->host_model == USB4_HOST_MODEL_INTEL_ADL) {
         /*
          * ICM-ICE-LAKE.md 2: read-only but for VS_CAP_15, _19 and _22
          * (QEMU leaves bytes after the header writable by default).
@@ -3157,7 +3179,7 @@ static void usb4_host_reset_hold(Object *obj, ResetType type)
          usb4_tunnel_port_power_cycling(usb4_host_power_domain(s)));
 
     usb4_host_hi_reset(s, "device reset");
-    if (usb4_host_icl(s)) {
+    if (usb4_host_icl(s) || s->host_model == USB4_HOST_MODEL_INTEL_ADL) {
         usb4_host_icl_vs_reset(s);
     }
     s->inmail_data = 0;
@@ -3213,7 +3235,7 @@ static void usb4_host_write_config(PCIDevice *pd, uint32_t addr,
         return;
     }
     pci_default_write_config(pd, addr, val, len);
-    if (usb4_host_icl(s)) {
+    if (usb4_host_icl(s) || s->host_model == USB4_HOST_MODEL_INTEL_ADL) {
         usb4_host_icl_vs_write(s, addr, len);
     }
     /* MSI/MSI-X enable changes INTx eligibility. */
@@ -3316,7 +3338,8 @@ static const Property usb4_host_properties[] = {
     DEFINE_PROP_ON_OFF_AUTO("itr-fixed", USB4Host, itr_fixed_prop,
                             ON_OFF_AUTO_AUTO),
     /* ADL-8: Intel MSI-X auto-clear (DMA misc bit 2) on intel-adl */
-    DEFINE_PROP_BOOL("intel-autoclear", USB4Host, intel_autoclear, false),
+    DEFINE_PROP_ON_OFF_AUTO("intel-autoclear", USB4Host, intel_autoclear_prop,
+                            ON_OFF_AUTO_AUTO),
 };
 
 static const VMStateDescription usb4_host_vmstate = {
