@@ -3370,13 +3370,17 @@ static char *usb4_get_links(Object *obj, Error **errp)
         USB4Port *p = &f->hr->ports[i];
         bool up = usb4_port_link_up(p);
         bool dual = !usb4_link_single(p) && (p->bonded || s->icm);
+        bool usb3 = up && p->partner &&
+                    p->partner->router->usb3.state == USB4_TUNNEL_UP;
 
         g_string_append_printf(out,
             "%s{\"port\":%u,\"speed\":%u,\"lanes\":%u,"
+            "\"mode\":\"gen%ux%u\",\"usb3\":%s,"
             "\"display_mbps\":%u,\"rx_bytes\":%" PRIu64 ","
             "\"tx_bytes\":%" PRIu64 ",\"fault\":%s,\"pcie\":%s,\"retimer\":%s}",
             i ? "," : "", i + 1, up ? (usb4_link_gen2(p) ? 10 : 20) : 0,
-            up ? (dual ? 2 : 1) : 0, p->display_mbps,
+            up ? (dual ? 2 : 1) : 0, p->gen2_only ? 2u : 3u,
+            p->single_lane ? 1u : 2u, usb3 ? "true" : "false", p->display_mbps,
             p->transferred[1], p->transferred[0], p->link_fault ? "true" : "false",
             usb4_fabric_tunnel_state(f, i + 1) == USB4_TUNNEL_UP ?
             "true" : "false", p->has_retimer ? "true" : "false");
