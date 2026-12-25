@@ -91,6 +91,9 @@ void usb4_router_adl_sb_image(USB4Router *r, USB4Port *p)
     p->sb[1].data[0] = r->product_id & 0xff;
     p->sb[1].data[1] = r->product_id >> 8;
     sb_load(p->rt_sb, adl_retimer_sb, ARRAY_SIZE(adl_retimer_sb));
+    g_clear_pointer(&p->rt_staged, g_free);
+    p->rt_length = 0;
+    p->rt_dirty = false;
     p->sb_adapter = NULL;
     if (p->sb_timer) {
         usb4_timer_del(p->sb_timer);
@@ -183,6 +186,11 @@ void usb4_router_adl_enumerated(USB4Router *r)
 #define RT_OP_CBLR    FOURCC('C', 'B', 'L', 'R')  /* Query Cable Retimer */
 #define RT_OP_GNSS    FOURCC('G', 'N', 'S', 'S')  /* NVM Sector Size */
 #define RT_OP_NVM_RD  FOURCC('A', 'F', 'R', 'R')  /* NVM Read */
+#define RT_OP_SET     FOURCC('B', 'O', 'P', 'S')
+#define RT_OP_WRITE   FOURCC('B', 'L', 'K', 'W')
+#define RT_OP_COMMIT  FOURCC('A', 'U', 'T', 'H')
+#define RT_OP_ERR     FOURCC('E', 'R', 'R', ' ')
+#define RT_NVM_SIZE   (1024 * 1024)
 #define RT_OP_BAD     FOURCC('!', 'C', 'M', 'D')
 
 /*
@@ -229,12 +237,63 @@ static void rt_op(USB4Port *hp, USB4Port *p)
     case RT_OP_GNSS:
         meta = 0x1000;              /* observed: 4 KiB sectors */
         break;
+    case RT_OP_SET:
+        hp->rt_offset = meta & 0x00fffffc;
+        hp->rt_length = 0;
+        if (hp->rt_offset >= RT_NVM_SIZE) {
+            res = RT_OP_ERR;
+            break;
+        }
+        if (!hp->rt_staged) {
+            hp->rt_staged = g_malloc0(RT_NVM_SIZE);
+            if (hp->rt_active) {
+                memcpy(hp->rt_staged, hp->rt_active, RT_NVM_SIZE);
+            } else {
+                for (unsigned i = 0; i < ARRAY_SIZE(adl_rt_nvm); i++) {
+                    usb4_st_le32(hp->rt_staged + adl_rt_nvm[i].off,
+                                 adl_rt_nvm[i].val);
+                }
+            }
+        }
+        break;
+    case RT_OP_WRITE:
+        if (!hp->rt_staged || !hp->rt_length || hp->rt_length % 4 ||
+            hp->rt_offset > RT_NVM_SIZE - hp->rt_length) {
+            res = RT_OP_ERR;
+            break;
+        }
+        memcpy(hp->rt_staged + hp->rt_offset, hp->rt_sb[18].data,
+               hp->rt_length);
+        hp->rt_offset += hp->rt_length;
+        hp->rt_length = 0;
+        hp->rt_dirty = true;
+        break;
+    case RT_OP_COMMIT:
+        /* Virtual bank switch only, no physical flash or vendor validation. */
+        if (!hp->rt_dirty) {
+            res = RT_OP_ERR;
+            break;
+        }
+        g_free(hp->rt_active);
+        hp->rt_active = g_steal_pointer(&hp->rt_staged);
+        hp->rt_dirty = false;
+        meta = 0;
+        break;
     case RT_OP_NVM_RD: {
         /* Metadata: byte address [23:0], dword count [27:24] (0: 16) */
         uint32_t addr = meta & 0x00fffffc;
         unsigned n = (meta >> 24) & 0xf;
 
         n = n ? n : 16;
+        hp->rt_length = 0;
+        if (addr > RT_NVM_SIZE - 4 * n) {
+            res = RT_OP_ERR;
+            break;
+        }
+        if (hp->rt_active) {
+            memcpy(hp->rt_sb[18].data, hp->rt_active + addr, 4 * n);
+            break;
+        }
         memset(hp->rt_sb[18].data, 0, sizeof(hp->rt_sb[18].data));
         for (unsigned i = 0; i < n; i++) {
             usb4_st_le32(hp->rt_sb[18].data + 4 * i,
@@ -303,6 +362,8 @@ unsigned usb4_router_adl_rt_access(USB4Port *p, unsigned index, unsigned reg,
     memcpy(s->data, buf, len);
     if (reg == 8) {
         rt_op(hp, p);
+    } else if (reg == 18) {
+        hp->rt_length = len;
     }
     return len;
 }

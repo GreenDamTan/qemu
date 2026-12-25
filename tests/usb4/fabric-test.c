@@ -1892,6 +1892,22 @@ static void adl_sb_read(unsigned target, unsigned idx, unsigned reg,
     }
 }
 
+static void adl_rt_transfer(unsigned reg, unsigned len, bool write, uint32_t *data)
+{
+    if (write) {
+        CHECK(wr(HOST, USB4_CS_ADAPTER, 1, 0x92, len / 4, data) == 0,
+              "retimer data");
+    }
+    wr1(HOST, USB4_CS_ADAPTER, 1, 0x91, reg | (len << 8) | (2u << 16) |
+        (1u << 20) | (write ? 1u << 24 : 0) | (1u << 31));
+    advance(5);
+    CHECK(!(rd1(HOST, USB4_CS_ADAPTER, 1, 0x91) & (3u << 25 | 1u << 31)),
+          "retimer command completed");
+    if (!write) {
+        rd(HOST, USB4_CS_ADAPTER, 1, 0x92, len / 4, data);
+    }
+}
+
 static void test_adl_sideband(void)
 {
     USB4FabricConfig cfg = {
@@ -1906,6 +1922,30 @@ static void test_adl_sideband(void)
     adl_sb_read(0, 0, 1, 4, pid, 2);
     CHECK(usb4_fabric_attach(fab, 1, &predev, NULL), "adl attach");
     adl_sb_read(2, 1, 1, 1, rtpid, 2);      /* retimer Product ID */
+    {
+        uint32_t dw[16] = { 0x44 };
+
+        adl_rt_transfer(9, 4, true, dw);
+        dw[0] = 0x53504f42; /* BOPS */
+        adl_rt_transfer(8, 4, true, dw);
+        dw[0] = 0x00112233;
+        adl_rt_transfer(18, 4, true, dw);
+        dw[0] = 0x574b4c42; /* BLKW */
+        adl_rt_transfer(8, 4, true, dw);
+        for (int active = 0; active <= 1; active++) {
+            if (active) {
+                dw[0] = 0x48545541; /* AUTH */
+                adl_rt_transfer(8, 4, true, dw);
+            }
+            dw[0] = 0x02000044;
+            adl_rt_transfer(9, 4, true, dw);
+            dw[0] = 0x52524641; /* AFRR */
+            adl_rt_transfer(8, 4, true, dw);
+            adl_rt_transfer(18, 8, false, dw);
+            CHECK(dw[0] == (active ? 0x00112233 : 0xaaaa2b2d) &&
+                  dw[1] == 0x0428a800, "retimer bank %d", active);
+        }
+    }
     usb4_fabric_free(fab);
     fab = saved;
 }
