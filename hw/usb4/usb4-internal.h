@@ -526,6 +526,7 @@ bool usb4_device_lc_uuid_captured(USB4Device *d);
 /* More device router accessors (DROM strings, 1-based host port). */
 unsigned usb4_device_port(USB4Device *d);
 USB4Host *usb4_device_host(USB4Device *d);
+unsigned usb4_device_root_port(USB4Device *d);
 /*
  * Test-only (x-cable, docs/FAULTS.md): pull (@in false) or put back the
  * cable of @d. Pulling is the surprise removal of device_del without

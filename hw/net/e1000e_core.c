@@ -646,6 +646,10 @@ e1000e_tx_pkt_send(E1000ECore *core, struct e1000e_tx *tx, int queue_index)
         return net_tx_pkt_send_custom(tx->tx_pkt, false,
                                       e1000e_tx_pkt_callback, core);
     } else {
+        if (core->owner->reserve_link) {
+            core->link_ready_ns[0] = core->owner->reserve_link(
+                core->owner->link_opaque, false, net_tx_pkt_get_total_len(tx->tx_pkt));
+        }
         return net_tx_pkt_send(tx->tx_pkt, queue);
     }
 }
@@ -891,6 +895,22 @@ e1000e_rx_ring_init(E1000ECore *core, E1000E_RxRing *rxr, int idx)
     rxr->i      = &i[idx];
 }
 
+static void e1000e_link_resume(void *opaque);
+
+static bool e1000e_link_wait(E1000ECore *core, unsigned direction)
+{
+    int64_t ready = core->link_ready_ns[direction];
+
+    if (!ready || ready <= qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
+        return false;
+    }
+    if (!core->link_timer) {
+        core->link_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, e1000e_link_resume, core);
+    }
+    timer_mod_anticipate_ns(core->link_timer, ready);
+    return true;
+}
+
 static void
 e1000e_start_xmit(E1000ECore *core, const E1000E_TxRing *txr)
 {
@@ -906,6 +926,10 @@ e1000e_start_xmit(E1000ECore *core, const E1000E_TxRing *txr)
     }
 
     while (!e1000e_ring_empty(core, txi)) {
+        if (e1000e_link_wait(core, 0)) {
+            cause &= ~E1000_ICS_TXQE;
+            break;
+        }
         base = e1000e_ring_head_descr(core, txi);
 
         pci_dma_read(core->owner, base, &desc, sizeof(desc));
@@ -924,6 +948,22 @@ e1000e_start_xmit(E1000ECore *core, const E1000E_TxRing *txr)
     }
 
     net_tx_pkt_reset(txr->tx->tx_pkt, net_tx_pkt_unmap_frag_pci, core->owner);
+}
+
+static void e1000e_link_resume(void *opaque)
+{
+    E1000ECore *core = opaque;
+
+    for (unsigned i = 0; i < E1000E_NUM_QUEUES; i++) {
+        E1000E_TxRing txr;
+
+        e1000e_tx_ring_init(core, &txr, i);
+        if ((core->mac[i ? TARC1 : TARC0] & E1000_TARC_ENABLE) &&
+            !e1000e_ring_empty(core, txr.i)) {
+            e1000e_start_xmit(core, &txr);
+        }
+    }
+    e1000e_start_recv(core);
 }
 
 static bool
@@ -1648,7 +1688,17 @@ e1000e_rx_fix_l4_csum(E1000ECore *core, struct NetRxPkt *pkt)
 ssize_t
 e1000e_receive_iov(E1000ECore *core, const struct iovec *iov, int iovcnt)
 {
-    return e1000e_receive_internal(core, iov, iovcnt, core->has_vnet);
+    ssize_t len;
+
+    if (e1000e_link_wait(core, 1)) {
+        return 0;
+    }
+    len = e1000e_receive_internal(core, iov, iovcnt, core->has_vnet);
+    if (len > 0 && core->owner->reserve_link) {
+        core->link_ready_ns[1] = core->owner->reserve_link(
+            core->owner->link_opaque, true, len);
+    }
+    return len;
 }
 
 static ssize_t
@@ -3378,6 +3428,10 @@ e1000e_core_pci_uninit(E1000ECore *core)
     int i;
 
     timer_free(core->autoneg_timer);
+    if (core->link_timer) {
+        timer_free(core->link_timer);
+        core->link_timer = NULL;
+    }
 
     e1000e_intrmgr_pci_unint(core);
 
@@ -3481,6 +3535,10 @@ static void e1000e_reset(E1000ECore *core, bool sw)
 {
     int i;
 
+    if (core->link_timer) {
+        timer_del(core->link_timer);
+    }
+    memset(core->link_ready_ns, 0, sizeof(core->link_ready_ns));
     timer_del(core->autoneg_timer);
 
     e1000e_intrmgr_reset(core);

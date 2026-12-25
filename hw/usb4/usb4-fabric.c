@@ -264,6 +264,26 @@ static void port_link_changed(USB4Port *dfp, bool was_up, bool up)
     }
 }
 
+/* Full duplex. Each direction has one virtual serialization clock shared
+ * by all devices behind the port. DP consumes downstream bandwidth only. */
+int64_t usb4_link_reserve(void *opaque, bool upstream, uint64_t bytes)
+{
+    USB4Port *p = opaque;
+    int64_t now = usb4_clock_ns();
+    int64_t *next = &p->available_ns[upstream];
+    unsigned mbps = usb4_link_gen2(p) ? 10000 : 20000;
+
+    if (!usb4_link_single(p) && (p->bonded || p->router->fabric->icm)) {
+        mbps *= 2;
+    }
+    if (!upstream) {
+        mbps -= p->display_mbps;
+    }
+    p->transferred[upstream] += bytes;
+    *next = MAX(now, *next) + (bytes * 8000 + mbps - 1) / mbps;
+    return *next;
+}
+
 /* Re-check one downstream facing port's link and hot plug state. */
 static void sync_dfp(USB4Port *dfp)
 {
@@ -272,6 +292,7 @@ static void sync_dfp(USB4Port *dfp)
 
     dfp->link_cached = up;
     if (was_up != up) {
+        dfp->available_ns[0] = dfp->available_ns[1] = 0;
         if (dfp->router->is_host) {
             USB4Fabric *f = dfp->router->fabric;
             unsigned i = f->event_seq++ % ARRAY_SIZE(f->link_events);
@@ -279,6 +300,9 @@ static void sync_dfp(USB4Port *dfp)
             f->link_events[i].ms = usb4_clock_ns() / 1000000;
             f->link_events[i].port = dfp->index;
             f->link_events[i].up = up;
+            if (f->display_changed) {
+                f->display_changed(f->host);
+            }
         }
         port_link_changed(dfp, was_up, up);
     }

@@ -85,6 +85,9 @@ struct PCIDevice {
 
     /* the following fields are read only */
     int32_t devfn;
+    /* Optional parent link scheduler, used only by emulated endpoints. */
+    int64_t (*reserve_link)(void *opaque, bool upstream, uint64_t bytes);
+    void *link_opaque;
     /*
      * Cached device to fetch requester ID from, to avoid the PCI tree
      * walking every time we invoke PCI request (e.g., MSI). For

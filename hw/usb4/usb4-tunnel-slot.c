@@ -63,6 +63,7 @@
 #include "qobject/qlist.h"
 #include "qobject/qjson.h"
 #include "usb4-tunnel-slot.h"
+#include "usb4-fabric-int.h"
 #include "usb4-harness.h"
 #include "trace.h"
 
@@ -572,6 +573,19 @@ static DeviceState *ts_new_dev(USB4TunnelSlot *ts, const char *type,
     }
     if (!hot) {
         dev->hotplugged = false;
+    }
+    if (ts->up_dev_path && (!strcmp(type, "nvme") ||
+                            !strcmp(type, "qemu-xhci") ||
+                            !strcmp(type, "e1000e"))) {
+        USB4Device *d = (USB4Device *)object_resolve_path(ts->up_dev_path, NULL);
+        USB4Host *host = d ? usb4_device_host(d) : NULL;
+        USB4Fabric *f = host ? usb4_host_get_fabric(host) : NULL;
+        unsigned port = d ? usb4_device_root_port(d) : 0;
+
+        if (f && port && port <= f->hr->nports) {
+            PCI_DEVICE(dev)->link_opaque = &f->hr->ports[port - 1];
+            PCI_DEVICE(dev)->reserve_link = usb4_link_reserve;
+        }
     }
     return dev;
 
