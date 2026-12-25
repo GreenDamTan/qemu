@@ -76,6 +76,7 @@ struct USB4Device {
     uint32_t nvme_nn;       /* NVMe Identify NN (0: default) */
     char *vendor_name;      /* DROM strings */
     char *model_name;
+    char *pcie_slot[2];
     bool dock;              /* PCIe switch with several endpoints */
     char *nic_netdev;       /* dock NIC backend, -netdev id */
     char *usb_drive;        /* dock USB storage, -blockdev node name */
@@ -206,6 +207,14 @@ USB4Host *usb4_device_host(USB4Device *d)
     return d->host;
 }
 
+unsigned usb4_device_root_port(USB4Device *d)
+{
+    while (d->parent_dev) {
+        d = d->parent_dev;
+    }
+    return d->port;
+}
+
 const char *usb4_device_vendor_name(USB4Device *d)
 {
     return d->vendor_name ? d->vendor_name : "QEMU";
@@ -217,6 +226,25 @@ const char *usb4_device_model_name(USB4Device *d)
         return d->model_name;
     }
     return d->dock ? "USB4 Dock" : "USB4 NVMe Enclosure";
+}
+
+/* Only one child dock can own this switch depth on a tunnel. */
+unsigned usb4_device_card_branch(USB4Device *d, bool *connected)
+{
+    for (unsigned k = 1; k <= d->downstream_ports; k++) {
+        USB4Device *child = d->child[k];
+
+        if (child && (child->pcie_slot[0] || child->pcie_slot[1])) {
+            *connected = !child->cable_out;
+            return k;
+        }
+    }
+    return 0;
+}
+
+const char *usb4_device_pcie_slot(USB4Device *d, unsigned index)
+{
+    return d->pcie_slot[index];
 }
 
 bool usb4_device_dock(USB4Device *d)
@@ -473,6 +501,10 @@ static void usb4_device_realize(DeviceState *dev, Error **errp)
                    "dialect=usb4, downstream-ports=0 and dock=off");
         return;
     }
+    if (!d->dock && (d->pcie_slot[0] || d->pcie_slot[1])) {
+        error_setg(errp, "PCIe slots require dock=on");
+        return;
+    }
     if (d->dock_nvme_hotplug &&
         (!d->dock || !d->drive || !*d->drive || d->nvme_namespaces)) {
         error_setg(errp, "usb4-device: x-dock-nvme-hotplug needs a dock with "
@@ -631,6 +663,8 @@ static const Property usb4_device_properties[] = {
      * device. Ids only; the backends are attached by the endpoints the
      * tunnel port creates on every tunnel up.
      */
+    DEFINE_PROP_STRING("x-pcie-slot1", USB4Device, pcie_slot[0]),
+    DEFINE_PROP_STRING("x-pcie-slot2", USB4Device, pcie_slot[1]),
     DEFINE_PROP_BOOL("dock", USB4Device, dock, false),
     DEFINE_PROP_STRING("nic-netdev", USB4Device, nic_netdev),
     DEFINE_PROP_STRING("usb-drive", USB4Device, usb_drive),

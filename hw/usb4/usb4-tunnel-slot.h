@@ -145,6 +145,7 @@ struct USB4TunnelSlot {
     OnOffAuto up_nvme_use_intel_id;
     char *up_namespaces;
     uint32_t up_nn;
+    char *up_pcie_slot[2];
     bool up_dock;               /* insert a dock, not a single NVMe */
     bool up_dock_nvme_hotplug;
     bool up_nvme_disconnected;
