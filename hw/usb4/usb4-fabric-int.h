@@ -275,6 +275,9 @@ struct USB4Port {
     USB4Port *partner;       /* port on the other side of the cable */
     bool dpr;                /* Downstream Port Reset asserted */
     bool link_cached;        /* DFP: link state last acted upon */
+    bool gen2_only;
+    bool single_lane;
+    bool link_fault;
     bool bonded;
     bool bond_reported;      /* lane 1 hot unplug sent after bonding */
     /*
@@ -423,6 +426,12 @@ struct USB4Router {
 #define USB4_MAX_ROUTERS 16
 
 struct USB4Fabric {
+    uint64_t event_seq;
+    struct {
+        int64_t ms;
+        unsigned port;
+        bool up;
+    } link_events[64];
     USB4Host *host;
     USB4FabricConfig cfg;
     USB4Router *hr;                          /* host router */
@@ -499,6 +508,8 @@ unsigned usb4_lane_state(USB4Adapter *a);
  */
 void usb4_router_lane_bond(USB4Router *r, USB4Adapter *a);
 bool usb4_port_link_up(USB4Port *p);
+bool usb4_link_gen2(USB4Port *p);
+bool usb4_link_single(USB4Port *p);
 bool usb4_lane_up(USB4Adapter *a);
 
 /*
