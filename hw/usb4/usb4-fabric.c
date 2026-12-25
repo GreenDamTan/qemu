@@ -669,7 +669,21 @@ static void reevaluate_kind(USB4Fabric *f, bool usb3, USB4TunnelReason why)
             t->boot_path = false;
         }
         if (t->handing_over) {
-            if (st == USB4_TUNNEL_DOWN && in.device_attached &&
+            USB4Router *parent = r;
+            bool fault = false;
+
+            /* A simulated cable fault leaves the router object attached.
+             * It must still end firmware handoff for the whole subtree. */
+            while (parent->up_port && parent->up_port->partner) {
+                USB4Port *p = parent->up_port->partner;
+
+                if (p->link_fault) {
+                    fault = true;
+                    break;
+                }
+                parent = p->router;
+            }
+            if (!fault && st == USB4_TUNNEL_DOWN && in.device_attached &&
                 t->dev == r->dev) {
                 continue;
             }

@@ -970,6 +970,12 @@ static uint32_t adp_read_dw(USB4Router *r, USB4Adapter *a, unsigned off)
             v |= (a->lane && a->port->bonded ? 0u :
                   tbt && !a->port->bonded ? 60u : 120u) << 20;
         }
+    } else if (a->kind == USB4_ADP_LANE && off == USB4_ADP_CAP_LANE &&
+               a->port->peer && usb4_link_single(a->port)) {
+        /* Linux xdomain.c uses the remote adapter's supported widths
+         * to decide whether to initiate bonding. The second lane is
+         * unavailable while this virtual cable is limited to x1. */
+        v = (v & ~(0x3fu << 20)) | (1u << 20);
     } else if (a->kind == USB4_ADP_LANE &&
                off == USB4_ADP_CAP_LANE + 1) {
         v = lane_cs1(a, v);
