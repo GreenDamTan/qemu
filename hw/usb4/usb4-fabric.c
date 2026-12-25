@@ -651,6 +651,12 @@ static void reevaluate_kind(USB4Fabric *f, bool usb3, USB4TunnelReason why)
         if (!usb3 && t->boot_path && st == USB4_TUNNEL_DOWN) {
             USB4Router *parent = r;
 
+            /* On S3 resume Linux clears the firmware adapters before it
+             * rebuilds the path, without necessarily asserting DPR. */
+            if (t->resume_path && in.lanes_up) {
+                t->handing_over = true;
+            }
+            t->resume_path = false;
             while (parent->up_port && parent->up_port->partner) {
                 USB4Port *p = parent->up_port->partner;
 
@@ -1148,12 +1154,38 @@ static uint64_t make_uuid(uint16_t vendor, const uint8_t *seed, size_t len)
     return ((uint64_t)vendor << 48) | ((h << 4) & 0x0000fffffffffff0ULL);
 }
 
+/* Linux tb_disconnect_and_release_dp() drops both DP resources on S3.
+ * Announce them again once its noirq resume has restored the routers. */
+static void dp_resume(void *opaque)
+{
+    USB4Fabric *f = opaque;
+    USB4Port *p = &f->hr->ports[f->cfg.display_port - 1];
+    USB4Router *r;
+    USB4Adapter *out;
+
+    if (!p->partner || !usb4_port_link_up(p)) {
+        return;
+    }
+    r = p->partner->router;
+    out = usb4_router_find_kind(r, USB4_ADP_DP_OUT, 0);
+    if (!out || (out->cs[0x10] & 0xc0000000) == 0xc0000000) {
+        return;
+    }
+    for (unsigned i = 1; i <= f->hr->max_adapter; i++) {
+        if (f->hr->adp[i].kind == USB4_ADP_DP_IN) {
+            usb4_fabric_hp_event(f->hr, i, false);
+        }
+    }
+    usb4_fabric_hp_event(r, out->num, false);
+}
+
 static void end_boot_handoff(void *opaque)
 {
     USB4Fabric *f = opaque;
 
     for (unsigned i = 0; i < f->ndr; i++) {
         f->dr[i]->tunnel.boot_path = false;
+        f->dr[i]->tunnel.resume_path = false;
         f->dr[i]->tunnel.handing_over = false;
     }
     usb4_fabric_reevaluate(f, USB4_TUNNEL_REASON_SURPRISE);
@@ -1224,6 +1256,7 @@ USB4Fabric *usb4_fabric_new(USB4Host *h, const USB4FabricConfig *cfg)
     f->hr = r;
     f->preos_window = cfg->preos_cm;
     f->handoff_timer = usb4_timer_new(end_boot_handoff, f);
+    f->dp_resume_timer = usb4_timer_new(dp_resume, f);
     usb4_router_reset(r);
     trace_usb4_fabric_new(nports, r->vendor_id, r->product_id, r->uuid);
     return f;
@@ -1235,6 +1268,7 @@ void usb4_fabric_free(USB4Fabric *f)
         return;
     }
     usb4_timer_free(f->handoff_timer);
+    usb4_timer_free(f->dp_resume_timer);
     for (unsigned d = 0; d < f->ndr; d++) {
         usb4_router_free(f->dr[d]);
     }
@@ -1272,8 +1306,10 @@ static void fabric_reset(USB4Fabric *f, bool wakeup)
      */
     trace_usb4_fabric_reset();
     usb4_timer_del(f->handoff_timer);
+    usb4_timer_del(f->dp_resume_timer);
     for (unsigned i = 0; i < f->ndr; i++) {
         f->dr[i]->tunnel.boot_path = false;
+        f->dr[i]->tunnel.resume_path = false;
         f->dr[i]->tunnel.handing_over = false;
     }
     /*
@@ -1317,6 +1353,14 @@ static void fabric_reset(USB4Fabric *f, bool wakeup)
     f->eval_hold = false;
     usb4_fabric_reevaluate(f, USB4_TUNNEL_REASON_SURPRISE);
     if (wakeup) {
+        if (f->cfg.display_port && !f->icm) {
+            usb4_timer_mod_ms(f->dp_resume_timer, 1500);
+        }
+        for (unsigned i = 0; i < f->ndr; i++) {
+            USB4TunnelTrack *t = &f->dr[i]->tunnel;
+
+            t->resume_path = f->cfg.preos_cm && t->state == USB4_TUNNEL_UP;
+        }
         return;
     }
     /*
