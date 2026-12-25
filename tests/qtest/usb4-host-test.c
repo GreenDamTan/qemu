@@ -1401,10 +1401,30 @@ static void test_device_help(void)
     g_assert_nonnull(strstr(out, "x-reply-faults=<str>"));
 }
 
+static void test_link_control(void)
+{
+    QTestState *qts = qtest_init("-nodefaults -machine pc "
+                                 "-device usb4-host,id=u4,ports=1");
+    const char *bad[] = { "0:up", "2:up", "1:4", "1:1x", "", "1:" };
+    const char *good[] = { "1:down", "1:3", "1:restore", "1:up" };
+    const char *fmt = "{'execute':'qom-set','arguments':{"
+                      "'path':'/machine/peripheral/u4',"
+                      "'property':'link-control','value':%s}}";
+
+    for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
+        qobject_unref(qtest_qmp_assert_failure_ref(qts, fmt, bad[i]));
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(good); i++) {
+        qtest_qmp_assert_success(qts, fmt, good[i]);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
+    qtest_add_func("/usb4-host/link-control", test_link_control);
     qtest_add_func("/usb4-host/device-help", test_device_help);
     qtest_add_func("/usb4-host/identity", test_identity);
     qtest_add_func("/usb4-host/identity-q35", test_identity_q35);

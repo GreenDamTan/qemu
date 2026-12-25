@@ -270,6 +270,14 @@ static void sync_dfp(USB4Port *dfp)
 
     dfp->link_cached = up;
     if (was_up != up) {
+        if (dfp->router->is_host) {
+            USB4Fabric *f = dfp->router->fabric;
+            unsigned i = f->event_seq++ % ARRAY_SIZE(f->link_events);
+
+            f->link_events[i].ms = usb4_clock_ns() / 1000000;
+            f->link_events[i].port = dfp->index;
+            f->link_events[i].up = up;
+        }
         port_link_changed(dfp, was_up, up);
     }
     hp_reconcile(dfp);
