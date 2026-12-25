@@ -692,6 +692,7 @@ void usb4_fabric_hp_enumerated(USB4Router *r);
 void usb4_fabric_hp_timer(void *opaque);
 void usb4_fabric_port_changed(USB4Port *p);
 void usb4_peer_bond(struct USB4Peer *s);
+void usb4_peer_clear(struct USB4Peer *s);
 void usb4_icm_peer_event(USB4Port *p, bool connected);
 void usb4_peer_send(struct USB4Peer *s, unsigned hop, uint8_t pdf,
                     const uint8_t *data, size_t len);
