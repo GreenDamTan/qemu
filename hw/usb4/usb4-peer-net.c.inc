@@ -174,7 +174,7 @@ static ssize_t tbnet_receive(NetClientState *nc, const uint8_t *buf, size_t len)
         stw_le_p(frame + 6, s->frame_id);
         stl_le_p(frame + 8, count);
         memcpy(frame + 12, buf + off, size);
-        usb4_fabric_peer_rx(s->dfp, TBNET_HOP, 0x12, frame, size + 12);
+        peer_queue(s, true, TBNET_HOP, 0x12, frame, size + 12);
     }
     s->frame_id++;
     return len;
