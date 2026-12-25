@@ -279,6 +279,12 @@ struct USB4Port {
     uint8_t peer_route;
     bool dpr;                /* Downstream Port Reset asserted */
     bool link_cached;        /* DFP: link state last acted upon */
+    bool gen2_only;
+    bool single_lane;
+    bool link_fault;
+    int64_t available_ns[2];
+    uint64_t transferred[2];
+    unsigned display_mbps;
     bool bonded;
     bool bond_reported;      /* lane 1 hot unplug sent after bonding */
     /*
@@ -318,6 +324,8 @@ typedef struct USB4HPEvent {
  * PCIe Upstream adapter.
  */
 typedef struct USB4TunnelTrack {
+    bool boot_path;
+    bool handing_over;
     USB4TunnelState state;
     USB4TunnelState prev;     /* during usb4_fabric_reevaluate() */
     USB4TunnelReason reason;
@@ -425,6 +433,13 @@ struct USB4Router {
 #define USB4_MAX_ROUTERS 16
 
 struct USB4Fabric {
+    void (*display_changed)(USB4Host *host);
+    uint64_t event_seq;
+    struct {
+        int64_t ms;
+        unsigned port;
+        bool up;
+    } link_events[64];
     USB4Host *host;
     USB4FabricConfig cfg;
     USB4Router *hr;                          /* host router */
@@ -450,6 +465,7 @@ struct USB4Fabric {
         uint8_t data[USB4_CTL_MAX_FRAME];
     } held[16];
     bool preos_window;                       /* firmware CM still in charge */
+    USB4Timer *handoff_timer;
 };
 
 /*
@@ -500,6 +516,8 @@ unsigned usb4_lane_state(USB4Adapter *a);
  */
 void usb4_router_lane_bond(USB4Router *r, USB4Adapter *a);
 bool usb4_port_link_up(USB4Port *p);
+bool usb4_link_gen2(USB4Port *p);
+bool usb4_link_single(USB4Port *p);
 bool usb4_lane_up(USB4Adapter *a);
 
 /*
@@ -681,6 +699,7 @@ void usb4_fabric_peer_rx(USB4Port *p, unsigned hop, uint8_t pdf,
                          const uint8_t *data, size_t len);
 void usb4_peer_control(USB4Router *hr, uint64_t route, uint8_t pdf,
                        const uint8_t *frame, size_t len);
+int64_t usb4_link_reserve(void *opaque, bool upstream, uint64_t bytes);
 /*
  * Device router @r leaves (@on) or re-enters its USB4 link for USB mode.
  * @quiet: inside a fabric reset, before the host router reports its

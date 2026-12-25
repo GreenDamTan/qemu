@@ -453,6 +453,13 @@ static void icm_announce(USB4ICM *icm, unsigned p)
     /* R11 for a TB3 router; 13.3 for a USB4 router */
     flags = !ip->usb4 ? ICM_DC_FLAGS :
             ip->single_lane ? ICM_DC_FLAGS_USB4_X1 : ICM_DC_FLAGS_USB4;
+    /* Linux icm.c takes link speed and width from the event flags. */
+    if (usb4_link_gen2(dr->up_port)) {
+        flags &= ~(1u << 7);
+    }
+    if (usb4_link_single(dr->up_port)) {
+        flags &= ~(1u << 5);
+    }
     dw[0] = icm_header(ICM_EV_DEVICE_CONNECTED, flags);
     for (unsigned i = 0; i < 4; i++) {
         dw[1 + i] = ldl_le_p(ip->uuid + 4 * i);

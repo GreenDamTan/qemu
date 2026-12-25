@@ -60,6 +60,7 @@ struct USB4TunnelDsp {
     uint32_t depth;
     bool registered;
     bool reserve_for_dock;
+    bool reserve_for_card;
     /* host tunnel target (no usb4-device): ACPI _DSD, as usb4-tunnel-port */
     uint32_t usb4_port_number;
     bool acpi_hotplug_d3;
@@ -111,19 +112,34 @@ static void dsp_realize(PCIDevice *d, Error **errp)
 {
     USB4TunnelDsp *s = USB4_TUNNEL_DSP(d);
     Error *local_err = NULL;
+    USB4Device *router = dsp_device(s);
+    bool connected = false;
+    unsigned branch = router ? usb4_device_card_branch(router, &connected) : 0;
+    bool card = s->reserve_for_card ||
+                (branch && branch == s->dport && !connected);
 
     USB4_TUNNEL_DSP_GET_CLASS(s)->parent_realize(d, &local_err);
     if (local_err) {
         error_propagate(errp, local_err);
         return;
     }
-    if (s->reserve_for_dock) {
+    /*
+     * Each first-level DFP reserves space for a complete dock. Repeating
+     * the reservation on its children can exceed the parent's bus range
+     * and leave SeaBIOS with a subordinate bus below the secondary bus.
+     */
+    /*
+     * SeaBIOS counts the populated child switch itself. Reserving bus
+     * ranges on all three siblings as well can overlap the child's
+     * subordinate bus. Only reserve the empty, cabled-out card branch.
+     */
+    if (card || (!branch && s->reserve_for_dock && s->depth <= 1)) {
         PCIResReserve reserve = {
-            .bus = 8,
-            .io = -1,
-            .mem_non_pref = 16 * MiB,
+            .bus = card ? 12 : 8,
+            .io = card ? 4 * KiB : -1,
+            .mem_non_pref = card ? 64 * MiB : 16 * MiB,
             .mem_pref_32 = -1,
-            .mem_pref_64 = -1,
+            .mem_pref_64 = card ? 2 * GiB : -1,
         };
 
         /*
@@ -150,6 +166,14 @@ static void dsp_realize(PCIDevice *d, Error **errp)
      */
     pci_long_test_and_set_mask(d->config + d->exp.exp_cap + PCI_EXP_LNKCAP,
                                PCI_EXP_LNKCAP_DLLLARC);
+    if (s->dev_path) {
+        /*
+         * A dock can vanish together with all of its downstream ports.
+         * The guest cannot poll their command status during teardown.
+         */
+        pci_long_test_and_set_mask(d->config + d->exp.exp_cap + PCI_EXP_SLTCAP,
+                                   PCI_EXP_SLTCAP_NCCS);
+    }
     pcie_cap_slot_enable_dllsc(d);
     if (!usb4_tunnel_slot_realize(&s->slot, d, &dsp_slot_ops, errp)) {
         USB4_TUNNEL_DSP_GET_CLASS(s)->parent_exit(d);
@@ -228,6 +252,8 @@ static const Property dsp_props[] = {
     DEFINE_PROP_STRING("usb4-device", USB4TunnelDsp, dev_path),
     DEFINE_PROP_UINT32("usb4-dport", USB4TunnelDsp, dport, 1),
     DEFINE_PROP_UINT32("x-depth", USB4TunnelDsp, depth, 1),
+    DEFINE_PROP_BOOL("x-reserve-for-card", USB4TunnelDsp,
+                     reserve_for_card, false),
     DEFINE_PROP_BOOL("x-reserve-for-dock", USB4TunnelDsp,
                      reserve_for_dock, false),
     DEFINE_PROP_UINT32("eject-timeout-ms", USB4TunnelDsp,
