@@ -235,6 +235,19 @@ static void adapter_reset(USB4Router *r, USB4Adapter *a)
     case USB4_ADP_USB3_UP:
         cs[2] = 0x01200102;
         break;
+    case USB4_ADP_DP_IN:
+    case USB4_ADP_DP_OUT:
+        cs[2] = a->kind == USB4_ADP_DP_IN ? 0x010e0101 : 0x010e0102;
+        cs[1] = 0x10;
+        cs[0x10] = USB4_CAP_PROTO << 8;
+        /* Two HBR lanes, DPCD 1.4, enough for the fixed 1080p monitor. */
+        cs[0x14] = 0x1141;
+        cs[0x17] = 0x80001141;
+        if (a->kind == USB4_ADP_DP_OUT && r->phys_depth == 1 &&
+            r->phys_route == 2 * r->fabric->cfg.display_port - 1) {
+            cs[0x12] |= 1u << 6;
+        }
+        break;
     default:
         break;
     }
@@ -342,6 +355,11 @@ void usb4_router_reset(USB4Router *r)
         adapter_reset(r, &r->adp[i]);
         if (r->img) {
             usb4_router_img_adapter_image(r, &r->adp[i]);
+            if (r->fabric->cfg.display_port && r->adp[i].kind == USB4_ADP_DP_IN) {
+                /* Preserve the image's capability chain, attach a live receiver. */
+                r->adp[i].cs[0x14] = 0x1141;
+                r->adp[i].cs[0x17] = 0x80001141;
+            }
         }
         if (r->asm4242) {
             usb4_router_asm_adapter_reset(r, &r->adp[i]);
@@ -419,6 +437,14 @@ USB4Router *usb4_router_new(USB4Fabric *f, bool is_host, unsigned nports,
         usb4_router_asm2464_layout(r);
     } else {
         layout_device(r, MIN(nports, USB4_MAX_PORTS - 1));
+    }
+    if (f->cfg.display_port && !r->adl && !r->asm4242 && !r->asm2464 &&
+        (is_host || (dev && usb4_device_dock(dev))) &&
+        r->max_adapter + 1 < USB4_MAX_ADAPTERS) {
+        USB4Adapter *dp = &r->adp[++r->max_adapter];
+
+        dp->kind = is_host ? USB4_ADP_DP_IN : USB4_ADP_DP_OUT;
+        dp->max_hop = 9;
     }
     for (i = 0; i < r->nports; i++) {
         r->ports[i].router = r;
@@ -732,6 +758,13 @@ static bool adp_mask(USB4Adapter *a, unsigned off, uint32_t *mask)
         off >= USB4_ADP_CAP_USB3 && off < USB4_ADP_CAP_USB3 + 5) {
         /* Table 8-14: bandwidth fields are hardwired 0 in a Device Router */
         *mask = off == USB4_ADP_CAP_USB3 ? 0xc0000000 : 0;
+        return true;
+    }
+    if (a->kind == USB4_ADP_DP_OUT && off >= 0x10 && off <= 0x18) {
+        static const uint32_t dp_mask[] = {
+            0xc7ff0000, 0x003fffff, 0, 0, 0, 0xffffffff, 0, 0, 0,
+        };
+        *mask = dp_mask[off - 0x10];
         return true;
     }
     if (a->kind == USB4_ADP_DP_IN && usb4_router_asm_adp_mask(a, off, mask)) {
@@ -1087,6 +1120,17 @@ static void router_op(USB4Router *r)
         goto done;
     }
     switch (op) {
+    case 0x10: /* Query, allocate or release a DP input. */
+    case 0x11:
+    case 0x12:
+        if (r->fabric->cfg.display_port) {
+            USB4Adapter *dp = usb4_router_adapter(r, meta & 0x3f);
+
+            status = !dp || dp->kind != USB4_ADP_DP_IN;
+        } else {
+            ons = true;
+        }
+        break;
     case ROP_DROM_READ: {
         /* Table 8-43..8-45 */
         unsigned dwaddr = (meta >> 2) & 0x1fff;
@@ -1585,6 +1629,10 @@ void usb4_router_lane_bond(USB4Router *r, USB4Adapter *a)
 static void adp_side_effect(USB4Router *r, USB4Adapter *a, unsigned off,
                             uint32_t old, uint32_t new)
 {
+    if (a->kind == USB4_ADP_DP_OUT && off == 0x10 &&
+        r->fabric->display_changed) {
+        r->fabric->display_changed(r->fabric->host);
+    }
     if (a->kind == USB4_ADP_USB3_DOWN && off == USB4_ADP_CAP_USB3 + 2 &&
         ((old ^ new) & (1u << 31))) {
         /*

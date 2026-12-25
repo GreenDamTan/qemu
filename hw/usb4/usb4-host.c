@@ -1982,14 +1982,20 @@ static bool usb4_host_xhci_check(USB4Host *s, bool final, Error **errp)
     return true;
 }
 
-/* Opt-in firmware-managed display path. The virtual monitor belongs to
- * VirtIO-GPU head 1, never to the primary console or a peer network link. */
+/* Linux enables DP OUT via ADP_DP_CS_0. With ICM the firmware owns the
+ * tunnel, so the guest never programs the adapters directly. */
 static void usb4_display_changed(USB4Host *s)
 {
     USB4Port *p = &s->fabric->hr->ports[s->display_port - 1];
     bool active = p->partner && usb4_port_link_up(p);
     QemuUIInfo info = { 0 };
 
+    if (active && !s->icm) {
+        USB4Router *r = p->partner->router;
+        USB4Adapter *out = usb4_router_find_kind(r, USB4_ADP_DP_OUT, 0);
+
+        active = out && (out->cs[0x10] & 0xc0000000) == 0xc0000000;
+    }
     if (s->display_active == active) {
         return;
     }
@@ -2935,6 +2941,7 @@ static void usb4_host_realize(PCIDevice *pd, Error **errp)
         cfg.router_device_id = USB4_GENERIC_ROUTER_DEVICE;
     }
     cfg.num_usb4_ports = s->num_ports;
+    cfg.display_port = s->display_port;
     cfg.uuid = s->uuid;
     {
         /*
