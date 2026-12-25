@@ -2710,6 +2710,24 @@ static void test_tb3_sw(void)
     test_tb3_sw_events_uuid();
 }
 
+static void test_link_budget(void)
+{
+    USB4Port p = { .single_lane = true, .gen2_only = true };
+    int64_t start = usb4_clock_ns();
+
+    CHECK(usb4_link_reserve(&p, true, 1250) == start + 1000,
+          "10 Gb/s upstream");
+    CHECK(usb4_link_reserve(&p, true, 1250) == start + 2000,
+          "second endpoint shares the upstream clock");
+    p.display_mbps = 3564;
+    CHECK(usb4_link_reserve(&p, false, 6436) == start + 8000,
+          "display reservation on independent downstream clock");
+    p.bonded = true;
+    p.single_lane = p.gen2_only = false;
+    CHECK(usb4_link_reserve(&p, true, 5000) == start + 3000,
+          "40 Gb/s after retraining");
+}
+
 int main(int argc, char **argv)
 {
     USB4FabricConfig cfg = {
@@ -2719,6 +2737,7 @@ int main(int argc, char **argv)
     };
 
     usb4_test_trace = getenv("USB4_TRACE") != NULL;
+    test_link_budget();
     test_crc();
     test_evaluator();
     test_drom_long_names();

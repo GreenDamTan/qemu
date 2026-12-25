@@ -278,6 +278,9 @@ struct USB4Port {
     bool gen2_only;
     bool single_lane;
     bool link_fault;
+    int64_t available_ns[2];
+    uint64_t transferred[2];
+    unsigned display_mbps;
     bool bonded;
     bool bond_reported;      /* lane 1 hot unplug sent after bonding */
     /*
@@ -426,6 +429,7 @@ struct USB4Router {
 #define USB4_MAX_ROUTERS 16
 
 struct USB4Fabric {
+    void (*display_changed)(USB4Host *host);
     uint64_t event_seq;
     struct {
         int64_t ms;
@@ -683,6 +687,7 @@ void usb4_fabric_hp_event(USB4Router *r, unsigned adapter, bool unplug);
 void usb4_fabric_hp_enumerated(USB4Router *r);
 void usb4_fabric_hp_timer(void *opaque);
 void usb4_fabric_port_changed(USB4Port *p);
+int64_t usb4_link_reserve(void *opaque, bool upstream, uint64_t bytes);
 /*
  * Device router @r leaves (@on) or re-enters its USB4 link for USB mode.
  * @quiet: inside a fabric reset, before the host router reports its

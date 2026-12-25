@@ -21,6 +21,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/timer.h"
+#include "hw/pci/pci_device.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/queue.h"
@@ -293,6 +294,7 @@ struct XHCIEPContext {
     unsigned int interval;
     int64_t mfindex_last;
     QEMUTimer *kick_timer;
+    int64_t link_ready_ns;
 };
 
 typedef struct XHCIEvRingSeg {
@@ -1652,6 +1654,18 @@ static int xhci_try_complete_packet(XHCITransfer *xfer)
     }
 
     if (xfer->packet.status == USB_RET_SUCCESS) {
+        XHCIEPContext *ep = xfer->epctx;
+
+        if (!ep->nr_pstreams && xfer->packet.actual_length &&
+            (ep->type == ET_BULK_IN || ep->type == ET_BULK_OUT)) {
+            Object *parent = OBJECT(ep->xhci)->parent;
+            PCIDevice *pci = (PCIDevice *)object_dynamic_cast(parent, TYPE_PCI_DEVICE);
+
+            if (pci && pci->reserve_link) {
+                ep->link_ready_ns = pci->reserve_link(pci->link_opaque,
+                    xfer->in_xfer, xfer->packet.actual_length);
+            }
+        }
         trace_usb_xhci_xfer_success(xfer, xfer->packet.actual_length);
         xfer->status = CC_SUCCESS;
         xhci_xfer_report(xfer);
@@ -1967,6 +1981,11 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
 
     epctx->kick_active++;
     while (1) {
+        if (epctx->link_ready_ns &&
+            epctx->link_ready_ns > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
+            timer_mod(epctx->kick_timer, epctx->link_ready_ns);
+            break;
+        }
         length = xhci_ring_chain_length(xhci, ring);
         if (length <= 0) {
             if (epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) {

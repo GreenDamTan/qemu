@@ -207,6 +207,14 @@ USB4Host *usb4_device_host(USB4Device *d)
     return d->host;
 }
 
+unsigned usb4_device_root_port(USB4Device *d)
+{
+    while (d->parent_dev) {
+        d = d->parent_dev;
+    }
+    return d->port;
+}
+
 const char *usb4_device_vendor_name(USB4Device *d)
 {
     return d->vendor_name ? d->vendor_name : "QEMU";
