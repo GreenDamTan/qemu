@@ -760,6 +760,14 @@ uint32_t usb4_router_tb3_read_dw(USB4Router *r, USB4Adapter *a, unsigned cs,
     v = a->cs[off];
     if (a->kind == USB4_ADP_LANE) {
         v = lane_read(a, off, v);
+        if (off == TB3_ADP_LANE_CS1 && usb4_lane_up(a)) {
+            if (usb4_link_gen2(a->port)) {
+                v = (v & ~(15u << 16)) | (8u << 16);
+            }
+            if (usb4_link_single(a->port)) {
+                v = (v & ~(63u << 20)) | (1u << 20);
+            }
+        }
     } else if ((a->kind == USB4_ADP_PCIE_DOWN ||
                 a->kind == USB4_ADP_PCIE_UP) && off == TB3_ADP_PCIE_CAP) {
         /*

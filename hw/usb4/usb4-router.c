@@ -527,6 +527,16 @@ static bool lane_disabled(USB4Adapter *a)
     return a && (a->cs[USB4_ADP_CAP_LANE + 1] & (1u << 14));
 }
 
+bool usb4_link_gen2(USB4Port *p)
+{
+    return p->gen2_only || (p->partner && p->partner->gen2_only);
+}
+
+bool usb4_link_single(USB4Port *p)
+{
+    return p->single_lane || (p->partner && p->partner->single_lane);
+}
+
 /*
  * Physical link of a USB4 port: cable present, no Downstream Port Reset
  * and lane 0 enabled on both sides (Spec 4.4.5, 4.4.6, 6.9). A device
@@ -538,6 +548,10 @@ bool usb4_port_link_up(USB4Port *p)
 {
     USB4Port *q = p->partner;
     USB4Port *dfp;
+
+    if (p->link_fault || (q && q->link_fault)) {
+        return false;
+    }
 
     if (p->peer) {
         return p->peer_connected && !p->dpr && !p->link_hold &&
@@ -563,6 +577,9 @@ bool usb4_lane_up(USB4Adapter *a)
     }
     if (a->lane == 0) {
         return true;
+    }
+    if (usb4_link_single(p)) {
+        return false;
     }
     return !lane_disabled(a) &&
            (p->peer || !lane_disabled(p->partner->lane[1]));
@@ -887,7 +904,8 @@ static uint32_t lane_cs1(USB4Adapter *a, uint32_t v)
     }
     v |= (uint32_t)st << 26;
     if (st == USB4_LANE_CL0) {
-        v |= 0x4u << 16;                       /* Current: Gen 3 */
+        /* Linux tb_port_get_link_speed() reads the per-lane speed. */
+        v |= (usb4_link_gen2(a->port) ? 8u : 4u) << 16;
         v |= (a->port->bonded ? 2u : 1u) << 20; /* Negotiated width */
     }
     return v;

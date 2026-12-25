@@ -53,7 +53,7 @@
 #include "system/block-backend.h"
 #include "block/block-io.h"
 #include "qom/object.h"
-#include "usb4-internal.h"
+#include "usb4-fabric-int.h"
 #include "trace.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(USB4Host, USB4_HOST)
@@ -340,6 +340,7 @@ struct USB4Host {
     bool preos_cm;              /* firmware CM before the OS (usb4-preos.c) */
     bool preos_usb3;            /* ... which also builds USB3 tunnels */
     uint32_t num_ports;
+    uint32_t preset[2];
     char *tunnel_port_id;       /* tunnel target for USB4 port 1 */
     char *tunnel_port2_id;      /* tunnel target for USB4 port 2 */
     /* USB3 Down adapter <-> xHCI mapping, ACPI only (usb4-usb3.c) */
@@ -2915,7 +2916,20 @@ static void usb4_host_realize(PCIDevice *pd, Error **errp)
     cfg.asm4242 = s->asm_cfg;
     cfg.preos_cm = s->preos_cm && s->profile == USB4_PROFILE_USB4_GENERIC;
     cfg.preos_usb3 = cfg.preos_cm && s->preos_usb3;
+    if (s->preset[0] > 3 || s->preset[1] > 3 ||
+        (s->preset[1] && s->num_ports < 2)) {
+        error_setg(errp, "Invalid USB4 port mode or port number");
+        return;
+    }
     s->fabric = usb4_fabric_new(s, &cfg);
+    if (s->fabric) {
+        for (unsigned i = 0; i < MIN(s->fabric->hr->nports, 2); i++) {
+            USB4Port *p = &s->fabric->hr->ports[i];
+
+            p->gen2_only = s->preset[i] & 1;
+            p->single_lane = s->preset[i] & 2;
+        }
+    }
     if (!s->fabric) {
         warn_report_once("usb4-host: no fabric available (stub build); "
                          "ring 0 frames will be dropped");
@@ -3181,6 +3195,8 @@ static const Property usb4_host_properties[] = {
     DEFINE_PROP_UINT32("asm-nvm-date", USB4Host, asm_cfg.nvm_date, 0x250708),
     DEFINE_PROP_BOOL("intx", USB4Host, intx_on, true),
     DEFINE_PROP_UINT32("ports", USB4Host, num_ports, 2),
+    DEFINE_PROP_UINT32("port1-mode", USB4Host, preset[0], 0),
+    DEFINE_PROP_UINT32("port2-mode", USB4Host, preset[1], 0),
     DEFINE_PROP_STRING("tunnel-port", USB4Host, tunnel_port_id),
     DEFINE_PROP_STRING("tunnel-port2", USB4Host, tunnel_port2_id),
     DEFINE_PROP_STRING("usb3-xhci", USB4Host, usb3_xhci_id),
@@ -3276,10 +3292,94 @@ static void usb4_host_class_init(ObjectClass *klass, const void *data)
     set_bit(DEVICE_CATEGORY_USB, dc->categories);
 }
 
+static char *usb4_get_links(Object *obj, Error **errp)
+{
+    USB4Host *s = USB4_HOST(obj);
+    USB4Fabric *f = s->fabric;
+    GString *out;
+    uint64_t count;
+
+    if (!f) {
+        return g_strdup("{}");
+    }
+    out = g_string_new("{\"ports\":[");
+    for (unsigned i = 0; i < f->hr->nports; i++) {
+        USB4Port *p = &f->hr->ports[i];
+        bool up = usb4_port_link_up(p);
+        bool dual = !usb4_link_single(p) && (p->bonded || s->icm);
+
+        g_string_append_printf(out,
+            "%s{\"port\":%u,\"speed\":%u,\"lanes\":%u,"
+            "\"fault\":%s,\"pcie\":%s,\"retimer\":%s}",
+            i ? "," : "", i + 1, up ? (p->gen2_only ? 10 : 20) : 0,
+            up ? (dual ? 2 : 1) : 0, p->link_fault ? "true" : "false",
+            usb4_fabric_tunnel_state(f, i + 1) == USB4_TUNNEL_UP ?
+            "true" : "false", p->has_retimer ? "true" : "false");
+    }
+    g_string_append(out, "],\"events\":[");
+    count = MIN(f->event_seq, ARRAY_SIZE(f->link_events));
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t seq = f->event_seq - count + i;
+        unsigned idx = seq % ARRAY_SIZE(f->link_events);
+
+        g_string_append_printf(out,
+            "%s{\"seq\":%" PRIu64 ",\"ms\":%" PRId64 ",\"port\":%u,"
+            "\"up\":%s}", i ? "," : "", seq + 1, f->link_events[idx].ms,
+            f->link_events[idx].port, f->link_events[idx].up ?
+            "true" : "false");
+    }
+    g_string_append(out, "]}");
+    return g_string_free(out, false);
+}
+
+static void usb4_set_link(Object *obj, const char *value, Error **errp)
+{
+    USB4Host *s = USB4_HOST(obj);
+    USB4Port *p;
+    unsigned port;
+    const char *mode;
+
+    if (!s->fabric || !value || value[0] < '1' || value[0] > '2' ||
+        value[1] != ':' || value[0] - '0' > s->fabric->hr->nports) {
+        error_setg(errp, "Expected a valid port:mode");
+        return;
+    }
+    port = value[0] - '1';
+    p = &s->fabric->hr->ports[port];
+    mode = value + 2;
+    if (!strcmp(mode, "down")) {
+        p->link_fault = true;
+    } else if (!strcmp(mode, "up")) {
+        p->link_fault = false;
+    } else {
+        unsigned preset = s->preset[port];
+
+        if (strcmp(mode, "restore") &&
+            (qemu_strtoui(mode, NULL, 10, &preset) || preset > 3)) {
+            error_setg(errp, "Expected down, up, restore or 0..3");
+            return;
+        }
+        if (usb4_port_link_up(p) &&
+            (p->gen2_only != !!(preset & 1) ||
+             p->single_lane != !!(preset & 2))) {
+            error_setg(errp, "Disconnect the link before changing its mode");
+            return;
+        }
+        p->gen2_only = preset & 1;
+        p->single_lane = preset & 2;
+        if (!strcmp(mode, "restore")) {
+            p->link_fault = false;
+        }
+    }
+    usb4_fabric_port_changed(p);
+}
+
 static void usb4_host_instance_init(Object *obj)
 {
     /* Hybrid device: express on a PCIe bus, conventional elsewhere. */
     PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
+    object_property_add_str(obj, "link-state", usb4_get_links, NULL);
+    object_property_add_str(obj, "link-control", NULL, usb4_set_link);
     /* R28: platform force power, settable at run time with qom-set */
     object_property_add_bool(obj, "force-power", usb4_host_get_force_power,
                              usb4_host_set_force_power);
