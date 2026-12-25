@@ -302,6 +302,11 @@ struct USB4Port {
      */
     bool has_retimer;
     USB4SBReg rt_sb[USB4_SB_REGS];
+    uint8_t *rt_active;
+    uint8_t *rt_staged;
+    unsigned rt_offset;
+    unsigned rt_length;
+    bool rt_dirty;
     USB4Timer *sb_timer;
     USB4Adapter *sb_adapter;  /* lane 0 adapter with a pending request */
 };
