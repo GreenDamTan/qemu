@@ -28,8 +28,8 @@ static void tbnet_reply(USB4Port *p, uint32_t *out, unsigned count)
     usb4_ctl_send(p->router->fabric->host, USB4_PDF_XDOMAIN_RESP, out, count);
 }
 
-static void tbnet_control(USB4Peer *s, uint8_t pdf, const uint8_t *buf,
-                          size_t len)
+static bool tbnet_control(USB4Port *p, USB4Peer *s, uint8_t pdf,
+                          const uint8_t *buf, size_t len)
 {
     static const uint32_t discovery[] = {
         0x0ed738b6, 0xbb40ff42, 0xe290c297, 0x07ffb2c0,
@@ -37,22 +37,39 @@ static void tbnet_control(USB4Peer *s, uint8_t pdf, const uint8_t *buf,
     static const uint32_t ip[] = {
         0x9e588f79, 0x478a1636, 0x6456c697, 0xddc820a9,
     };
-    USB4Port *p = s->dfp;
+    const uint8_t *id = s ? p->peer_uuid : p->retired_peer_uuid;
     uint32_t out[64] = { 0 }, uuid[4];
     unsigned n = len / 4 - 1, offset;
 
     if (len < 36 || len > USB4_CTL_MAX_FRAME || len % 4 ||
         !usb4_ctl_frame_crc_ok(buf, len)) {
-        return;
+        return false;
     }
     for (unsigned i = 0; i < n; i++) {
         out[i] = usb4_get_be32(buf + i * 4);
     }
     if ((out[2] & 63) != n - 3) {
-        return;
+        return false;
     }
     for (unsigned i = 0; i < 4; i++) {
-        uuid[i] = ldl_le_p(p->peer_uuid + i * 4);
+        uuid[i] = ldl_le_p(id + i * 4);
+    }
+    if (!s) {
+        if (pdf != USB4_PDF_XDOMAIN_RESP || n < 17 ||
+            !(uuid[0] | uuid[1] | uuid[2] | uuid[3]) ||
+            memcmp(out + 3, ip, sizeof(ip)) ||
+            memcmp(out + 11, uuid, sizeof(uuid))) {
+            return false;
+        }
+        /* A fresh LOGIN to the same peer ends the old session's grace. */
+        if (out[15] == 0 && n == 23 && out[17] == 1 &&
+            out[18] >= 8 && out[18] <= 255 && p->peer_connected &&
+            !memcmp(p->peer_uuid, id, sizeof(p->peer_uuid))) {
+            memset(p->retired_peer_uuid, 0, sizeof(p->retired_peer_uuid));
+        }
+        if (out[15] != 2 || n != 17) {
+            return false;
+        }
     }
     if (!memcmp(out + 3, discovery, sizeof(discovery)) &&
         pdf == USB4_PDF_XDOMAIN_REQ) {
@@ -67,11 +84,11 @@ static void tbnet_control(USB4Peer *s, uint8_t pdf, const uint8_t *buf,
             break;
         case 3: /* Properties */
             if (n != 17 || memcmp(out + 12, uuid, sizeof(uuid))) {
-                return;
+                return false;
             }
             offset = out[16] & 0xffff;
             if (offset >= ARRAY_SIZE(tbnet_properties)) {
-                return;
+                return false;
             }
             out[7] = 4;
             memcpy(out + 12, out + 8, sizeof(uuid));
@@ -95,7 +112,7 @@ static void tbnet_control(USB4Peer *s, uint8_t pdf, const uint8_t *buf,
                !memcmp(out + 11, uuid, sizeof(uuid))) {
         memcpy(out + 11, out + 7, sizeof(uuid));
         memcpy(out + 7, uuid, sizeof(uuid));
-        if (out[15] == 0 && n == 23 && out[17] == 1 &&
+        if (s && out[15] == 0 && n == 23 && out[17] == 1 &&
             out[18] >= 8 && out[18] <= 255) {
             /* A login is symmetric. Answer first, then offer our path. */
             s->guest_hop = out[18];
@@ -112,13 +129,16 @@ static void tbnet_control(USB4Peer *s, uint8_t pdf, const uint8_t *buf,
             out[18] = TBNET_HOP;
             out[19] = out[20] = 0;
             tbnet_reply(p, out, 23);
-        } else if (out[15] == 2) {
-            s->guest_hop = s->next = 0;
+        } else if (out[15] == 2 && n == 17) {
+            if (s) {
+                s->guest_hop = s->next = 0;
+            }
             out[15] = 3;
             out[17] = 0;
             tbnet_reply(p, out, 18);
         }
     }
+    return true;
 }
 
 /*
