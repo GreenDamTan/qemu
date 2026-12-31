@@ -39,6 +39,7 @@ enum {
     ICM_CMD_BOOT_ACL = 0x18,
     ICM_EV_DEVICE_CONNECTED = 0x03,
     ICM_EV_DEVICE_DISCONNECTED = 0x04,
+    ICM_EV_RTD3_VETO = 0x0a,
 };
 
 /* NHI mailbox commands, ICM-PROTOCOL.md 2.3 */
@@ -942,6 +943,18 @@ static void icm_driver_ready(USB4ICM *icm)
     trace_usb4_icm_driver_ready(icm->cfg.security, icm->cfg.rtd3,
                                 icm->cfg.boot_acl_slots);
     icm_send(icm, USB4_PDF_ICM_RESP, dw, icm_tr(icm) ? ICM_TR_DR_WORDS : 2);
+
+    /*
+     * Linux icm_icl_driver_ready() assumes RTD3 support unconditionally.
+     * This NHI cannot wake the guest from runtime D3 on cable insertion.
+     * Request an ICM veto on each bind and resume to keep hotplug working.
+     * icm_icl_rtd3_veto() treats any nonzero reason as a request to stay on.
+     */
+    if (icm->cfg.dialect == USB4_ICM_DIALECT_ICL) {
+        uint32_t veto[] = { icm_header(ICM_EV_RTD3_VETO, 0), 1 };
+
+        icm_send(icm, USB4_PDF_ICM_EVENT, veto, ARRAY_SIZE(veto));
+    }
 
     /* R8, R12: then announce every attached router, in adapter order. */
     icm->driver_ready = true;
