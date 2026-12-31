@@ -121,6 +121,43 @@ static void tbnet_control(USB4Peer *s, uint8_t pdf, const uint8_t *buf,
     }
 }
 
+/*
+ * Linux thunderbolt-net sends a whole TSO packet as ThunderboltIP
+ * fragments. A native peer can consume it, but an Ethernet bridge drops
+ * frames larger than its MTU. Use standard Ethernet segments on this
+ * path only. Keep non-TCP jumbo frames intact for jumbo-capable bridges.
+ */
+static void tbnet_send_ethernet(NetClientState *nc, uint8_t *data, size_t len)
+{
+    struct iovec iov = { .iov_base = data, .iov_len = len };
+    struct NetTxPkt *pkt;
+    eth_ip4_hdr_info ip4;
+    eth_ip6_hdr_info ip6;
+    eth_l4_hdr_info l4;
+    bool ipv4, ipv6;
+    size_t l3off, l4off, payload;
+
+    if (len <= ETH_MTU + ETH_HLEN) {
+        qemu_send_packet(nc, data, len);
+        return;
+    }
+    eth_get_protocols(&iov, 1, 0, &ipv4, &ipv6, &l3off, &l4off, &payload,
+                      &ip6, &ip4, &l4);
+    if (l4.proto != ETH_L4_HDR_PROTO_TCP || len <= ETH_MTU + l3off ||
+        payload < l4off + sizeof(l4.hdr.tcp) || payload >= ETH_MTU + l3off) {
+        qemu_send_packet(nc, data, len);
+        return;
+    }
+    net_tx_pkt_init(&pkt, 1);
+    if (net_tx_pkt_add_raw_fragment(pkt, data, len) &&
+        net_tx_pkt_parse(pkt) &&
+        net_tx_pkt_build_vheader(pkt, true, true, ETH_MTU + l3off - payload)) {
+        net_tx_pkt_update_ip_checksums(pkt);
+        net_tx_pkt_send(pkt, nc);
+    }
+    net_tx_pkt_uninit(pkt);
+}
+
 static void tbnet_transmit(USB4Peer *s, const uint8_t *buf, size_t len)
 {
     unsigned size, index, id, count;
@@ -149,7 +186,7 @@ static void tbnet_transmit(USB4Peer *s, const uint8_t *buf, size_t len)
     if (++s->next == count) {
         s->next = 0;
         if (s->offset >= 14) {
-            qemu_send_packet(qemu_get_queue(s->nic), s->packet, s->offset);
+            tbnet_send_ethernet(qemu_get_queue(s->nic), s->packet, s->offset);
         }
     }
 }
