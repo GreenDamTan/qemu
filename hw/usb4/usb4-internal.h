@@ -644,9 +644,4 @@ bool usb4_icm_parse_boot_acl(const char *list, uint32_t acl[32],
 /* ACPI (usb4-acpi.c)                                                   */
 /* ------------------------------------------------------------------ */
 
-/* True if a usb4-host with profile=usb4-generic exists in the machine,
- * in which case the machine's ACPI builder adds the USB4 _OSC grant
- * and the _DSD port mapping. */
-bool usb4_acpi_generic_present(void);
-
 #endif /* HW_USB4_INTERNAL_H */
