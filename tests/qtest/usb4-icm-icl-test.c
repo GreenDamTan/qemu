@@ -302,6 +302,7 @@ static uint32_t mailbox(T *t, uint8_t cmd)
 static void icm_bind(T *t, uint32_t *resp)
 {
     uint32_t dr = 0x00000003, v;
+    uint32_t event[BUF_SIZE / sizeof(uint32_t)];
 
     v = qpci_config_readl(t->dev, VS_CAP_22);
     v = (v & ~0xff000000u) | (0x22u << 24) | 2;
@@ -315,6 +316,10 @@ static void icm_bind(T *t, uint32_t *resp)
     icm_cmd(t, &dr, 1);
     /* ICL3: the Titan Ridge four-word response */
     g_assert_cmpuint(icm_expect(t, PDF_ICM_RESP, resp), ==, 4);
+    /* Keep an idle domain awake for cable insertion, including after resume. */
+    g_assert_cmpuint(icm_expect(t, PDF_ICM_EVENT, event), ==, 2);
+    g_assert_cmphex(event[0], ==, 0x0100000a);
+    g_assert_cmpuint(event[1], !=, 0);
 }
 
 /*
