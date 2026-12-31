@@ -276,6 +276,7 @@ struct USB4Port {
     struct USB4Peer *peer;   /* reserved inter-domain cable endpoint */
     bool peer_connected;
     uint8_t peer_uuid[16];
+    uint8_t retired_peer_uuid[16]; /* unplug pending in the guest */
     uint8_t peer_route;
     bool dpr;                /* Downstream Port Reset asserted */
     bool link_cached;        /* DFP: link state last acted upon */

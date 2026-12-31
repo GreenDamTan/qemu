@@ -78,8 +78,19 @@ void usb4_peer_control(USB4Router *hr, uint64_t route, uint8_t pdf,
         return;
     }
     a = usb4_router_adapter(hr, route);
-    if (!a || a->kind != USB4_ADP_LANE || !a->port->peer ||
-        !usb4_lane_up(a)) {
+    if (!a || a->kind != USB4_ADP_LANE || !a->port) {
+        return;
+    }
+    /*
+     * A paused guest can process unplug after a replacement cable is up.
+     * Complete the old LOGOUT locally before routing to the new session:
+     * Linux tbnet_stop() otherwise holds RTNL for ten one-second retries.
+     */
+    if (!a->lane && !a->port->partner && pdf == USB4_PDF_XDOMAIN_RESP &&
+        tbnet_control(a->port, NULL, pdf, frame, len)) {
+        return;
+    }
+    if (!a->port->peer || !usb4_lane_up(a)) {
         return;
     }
     usb4_peer_send(a->port->peer, 0, pdf, frame, len);
@@ -123,7 +134,7 @@ static void peer_send_now(USB4Peer *s, unsigned hop, uint8_t pdf,
     }
     if (s->nic) {
         if (!hop) {
-            tbnet_control(s, pdf, frame, len);
+            tbnet_control(s->dfp, s, pdf, frame, len);
         } else if (hop == 1 && usb4_lane_up(s->dfp->lane[1])) {
             s->dfp->bonded = true;
             usb4_fabric_port_changed(s->dfp);
@@ -278,6 +289,7 @@ static void peer_event(void *opaque, QEMUChrEvent event)
         if (p->router->fabric->icm) {
             usb4_icm_peer_event(p, false);
         }
+        memcpy(p->retired_peer_uuid, p->peer_uuid, sizeof(p->peer_uuid));
         p->peer_route = 0;
     }
     p->peer_connected = event == CHR_EVENT_OPENED;

@@ -48,6 +48,7 @@
 #define PDF_READ             1
 #define PDF_WRITE            2
 #define PDF_HOTPLUG          5
+#define PDF_XDOMAIN_RESP     7
 #define PDF_ICM_EVENT        10
 #define PDF_ICM_CMD          11
 #define PDF_ICM_RESP         12
@@ -971,6 +972,54 @@ static void test_bad_rules(void)
     t_stop(t);
 }
 
+static void test_peer_logout(void)
+{
+    T *t = t_start(NULL, NULL, "-netdev hubport,id=br,hubid=9 "
+                   "-device usb4-peer,id=peer,bus=u4.0,port=1,netdev=br,"
+                   "mac=52:54:00:12:34:56");
+    /* Linux thunderbolt_ip_logout, including the peer's MAC-based UUID. */
+    uint32_t req[] = {
+        0, 1, 14, 0x9e588f79, 0x478a1636, 0x6456c697, 0xddc820a9,
+        1, 2, 3, 4, 0x12005452, 0x00405634, 0x80, 0, 2, 42,
+    };
+    uint32_t reply[64];
+    unsigned n;
+
+    rings_setup(t);
+    qtest_qmp_device_del(t->qts, "peer");
+    /* No stale login or logout for a different destination. */
+    req[11]++;
+    tx_frame(t, PDF_XDOMAIN_RESP, req, ARRAY_SIZE(req));
+    g_assert_cmpuint(rx_recv_nohp(t, reply, &n), ==, 0);
+    req[11]--;
+    req[15] = 0;
+    tx_frame(t, PDF_XDOMAIN_RESP, req, ARRAY_SIZE(req));
+    g_assert_cmpuint(rx_recv_nohp(t, reply, &n), ==, 0);
+    req[15] = 2;
+    tx_frame(t, PDF_XDOMAIN_RESP, req, ARRAY_SIZE(req));
+    g_assert_cmpuint(rx_recv_nohp(t, reply, &n), ==, PDF_XDOMAIN_RESP);
+    g_assert_cmpuint(n, ==, 18);
+    g_assert_cmpmem(reply + 7, 16, req + 11, 16);
+    g_assert_cmpmem(reply + 11, 16, req + 7, 16);
+    g_assert_cmpuint(reply[15], ==, 3);
+    g_assert_cmpuint(reply[16], ==, 42);
+    g_assert_cmpuint(reply[17], ==, 0);
+
+    /* Reconnect before the guest has processed the old removal. */
+    qtest_qmp_assert_success(t->qts, "{'execute': 'device_add', 'arguments': "
+                             "{'driver':'usb4-peer','id':'replacement',"
+                             "'bus':'u4.0','port':1,'netdev':'br',"
+                             "'mac':'52:54:00:12:34:57'}}");
+    req[16]++;
+    tx_frame(t, PDF_XDOMAIN_RESP, req, ARRAY_SIZE(req));
+    g_assert_cmpuint(rx_recv_nohp(t, reply, &n), ==, PDF_XDOMAIN_RESP);
+    g_assert_cmpuint(n, ==, 18);
+    g_assert_cmpmem(reply + 7, 16, req + 11, 16);
+    g_assert_cmpuint(reply[15], ==, 3);
+    g_assert_cmpuint(reply[16], ==, 43);
+    t_stop(t);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -985,6 +1034,7 @@ int main(int argc, char **argv)
                    test_generic_drop_unplug);
     qtest_add_func("/usb4-fault/cable-props", test_cable_props);
     qtest_add_func("/usb4-fault/bad-rules", test_bad_rules);
+    qtest_add_func("/usb4-fault/peer-logout", test_peer_logout);
 
     return g_test_run();
 }
