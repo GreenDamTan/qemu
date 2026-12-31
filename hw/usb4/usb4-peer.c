@@ -9,6 +9,8 @@
 #include "hw/core/qdev-properties-system.h"
 #include "chardev/char-fe.h"
 #include "net/net.h"
+#include "system/dma.h"
+#include "../net/net_tx_pkt.h"
 #include "usb4-fabric-int.h"
 
 #define TYPE_USB4_PEER "usb4-peer"
