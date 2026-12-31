@@ -53,6 +53,7 @@
 #include "hw/core/resettable.h"
 #include "migration/vmstate.h"
 #include "monitor/qdev.h"
+#include "net/net.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "block/block-global-state.h"
@@ -756,6 +757,10 @@ static bool ts_build_card(DeviceState *dp, const char *spec, Error **errp)
         }
         dev->hotplugged = false;
         if (!qdev_set_id(dev, g_strdup(id), errp) ||
+            /* Replug must not register a second firmware IGD OpRegion. */
+            (!test && qdict_haskey(props, "sysfsdev") &&
+             !object_property_set_bool(OBJECT(dev), "x-igd-opregion",
+                                       false, errp)) ||
             !object_property_set_int(OBJECT(dev), "addr", fn, errp) ||
             (fn == 0 && qlist_size(functions) > 1 &&
              !object_property_set_bool(OBJECT(dev), "multifunction", true,
@@ -836,6 +841,8 @@ static bool ts_build_switch(USB4TunnelSlot *ts, DeviceState *up,
         if (!ep) {
             return false;
         }
+        Object *dock = i == 1 && ts->up_dev_path ?
+            object_resolve_path(ts->up_dev_path, NULL) : NULL;
         if (i == 0) {
             ok = (ts->up_dock_nvme_hotplug || !drive || !*drive ||
                   object_property_set_str(OBJECT(ep), "drive", drive,
@@ -847,6 +854,13 @@ static bool ts_build_switch(USB4TunnelSlot *ts, DeviceState *up,
                  (!ts->up_nic_netdev || !*ts->up_nic_netdev ||
                   object_property_set_str(OBJECT(ep), "netdev",
                                           ts->up_nic_netdev, errp));
+        }
+        if (ok && dock) {
+            g_autofree char *mac = object_property_get_str(dock, "nic-mac", NULL);
+
+            if (mac && *mac) {
+                ok = object_property_set_str(OBJECT(ep), "mac", mac, errp);
+            }
         }
         if (!ok) {
             ts_drop_dev(ep);
@@ -861,6 +875,14 @@ static bool ts_build_switch(USB4TunnelSlot *ts, DeviceState *up,
         if (!ts_realize_dev(ep, BUS(pci_bridge_get_sec_bus(PCI_BRIDGE(dp))),
                             errp)) {
             return false;
+        }
+        if (dock && ts->up_nic_netdev) {
+            NetClientState *nc = qemu_find_netdev(ts->up_nic_netdev);
+
+            if (nc && nc->peer) {
+                net_client_set_link(&nc, 1,
+                    !object_property_get_bool(dock, "nic-link-down", NULL));
+            }
         }
         if (i == 0) {
             usb4_harness_attach(ts, PCI_DEVICE(ep));

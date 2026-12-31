@@ -51,6 +51,7 @@
 #include "hw/core/qdev.h"
 #include "hw/core/qdev-properties.h"
 #include "qom/object.h"
+#include "net/net.h"
 #include "usb4-internal.h"
 #include "trace.h"
 
@@ -79,6 +80,8 @@ struct USB4Device {
     char *pcie_slot[2];
     bool dock;              /* PCIe switch with several endpoints */
     char *nic_netdev;       /* dock NIC backend, -netdev id */
+    char *nic_mac;
+    bool nic_link_down;
     char *usb_drive;        /* dock USB storage, -blockdev node name */
     char *usb3_devs;        /* USB devices behind the USB3 Up adapter */
     char *model_str;        /* "default" or "asm2464" */
@@ -667,6 +670,7 @@ static const Property usb4_device_properties[] = {
     DEFINE_PROP_STRING("x-pcie-slot2", USB4Device, pcie_slot[1]),
     DEFINE_PROP_BOOL("dock", USB4Device, dock, false),
     DEFINE_PROP_STRING("nic-netdev", USB4Device, nic_netdev),
+    DEFINE_PROP_STRING("nic-mac", USB4Device, nic_mac),
     DEFINE_PROP_STRING("usb-drive", USB4Device, usb_drive),
     /* ':'-separated ids of USB devices behind the USB3 tunnel */
     DEFINE_PROP_STRING("usb3-dev", USB4Device, usb3_devs),
@@ -811,9 +815,31 @@ static void usb4_device_set_nvme_disconnected(Object *obj, bool disconnected,
     d->nvme_disconnected = disconnected;
 }
 
+static bool dock_get_link_down(Object *obj, Error **errp)
+{
+    return USB4_DEVICE(obj)->nic_link_down;
+}
+
+static void dock_set_link_down(Object *obj, bool down, Error **errp)
+{
+    USB4Device *d = USB4_DEVICE(obj);
+
+    d->nic_link_down = down;
+    if (DEVICE(obj)->realized && d->nic_netdev) {
+        NetClientState *nc = qemu_find_netdev(d->nic_netdev);
+
+        if (nc && nc->peer) {
+            net_client_set_link(&nc, 1, !down);
+        }
+    }
+}
+
 static void usb4_device_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+
+    object_class_property_add_bool(klass, "nic-link-down", dock_get_link_down,
+                                   dock_set_link_down);
 
     object_class_property_add_bool(klass, "x-nvme-disconnected",
                                    usb4_device_get_nvme_disconnected,
