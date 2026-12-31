@@ -137,7 +137,9 @@ static void dsp_realize(PCIDevice *d, Error **errp)
         PCIResReserve reserve = {
             .bus = card ? 12 : 8,
             .io = card ? 4 * KiB : -1,
-            .mem_non_pref = card ? 64 * MiB : 16 * MiB,
+            /* Linux shares this window across the dock's sibling bridges
+             * on reconnect. Leave room for a 16 MiB aligned GPU BAR. */
+            .mem_non_pref = card ? 256 * MiB : 16 * MiB,
             .mem_pref_32 = -1,
             .mem_pref_64 = card ? 2 * GiB : -1,
         };
